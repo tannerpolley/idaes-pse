@@ -51,7 +51,7 @@ from idaes.models.unit_models.separator import (
 
 from idaes.core.util.config import is_physical_parameter_block
 from idaes.core.util.exceptions import ConfigurationError, InitializationError
-from idaes.core.util.model_serializer import from_json, to_json
+from idaes.core.util.model_serializer import from_json, StoreSpec, to_json
 from idaes.core.util.units_of_measurement import report_quantity
 import idaes.logger as idaeslog
 
@@ -60,6 +60,10 @@ __author__ = "Andrew Lee, Jaffer Ghouse, Douglas Allan"
 
 # Set up logger
 logger = logging.getLogger("idaes.unit_model")
+
+# State to restore before repeating initialization. Bounds are left out, as saving
+# them would replace any expressions with constants.
+_START_SPEC = StoreSpec.value_isfixed_isactive(only_fixed=False)
 
 
 class FlashInitializer(SingleControlVolumeUnitInitializer):
@@ -87,26 +91,38 @@ class FlashInitializer(SingleControlVolumeUnitInitializer):
         if model.config.ideal_separation:
             return super().initialize_main_model(model, copy_inlet_state)
 
-        start = to_json(model, return_dict=True)
+        start = to_json(model, return_dict=True, wts=_START_SPEC)
+        results = None
         try:
             results = super().initialize_main_model(model, copy_inlet_state)
             if check_optimal_termination(results):
                 return results
         except (InitializationError, ValueError):
-            # Solver interfaces raise ValueError if there is no solution to load
+            # Legacy solver interfaces raise ValueError if there is no solution to load
             pass
 
         self.get_logger(model).info(
             "Initialization failed, trying again with estimated outlet states."
         )
-        from_json(model, sd=start)
-        model.control_volume.estimate_outlet_state(always_estimate=True)
-        self.initialize_control_volume(model.control_volume, copy_inlet_state)
-        for state in model.estimate_separator_outlets():
-            initializer = self.get_submodel_initializer(state)
-            if initializer is not None:
-                initializer.initialize(state, output_level=self.get_output_level())
-        return super().initialize_main_model(model, copy_inlet_state)
+        failed = to_json(model, return_dict=True, wts=_START_SPEC)
+        from_json(model, sd=start, wts=_START_SPEC)
+        try:
+            model.control_volume.estimate_outlet_state(always_estimate=True)
+            self.initialize_control_volume(model.control_volume, copy_inlet_state)
+            for state in model.estimate_separator_outlets():
+                initializer = self.get_submodel_initializer(state)
+                if initializer is not None:
+                    initializer.initialize(state, output_level=self.get_output_level())
+            new_results = super().initialize_main_model(model, copy_inlet_state)
+            if results is None or check_optimal_termination(new_results):
+                return new_results
+        except InitializationError:
+            if results is None:
+                raise
+
+        # Initialization of any plug-ins may still recover from the first attempt
+        from_json(model, sd=failed, wts=_START_SPEC)
+        return results
 
 
 class FlashScaler(CustomScalerBase):
@@ -620,13 +636,13 @@ see property package for documentation.}""",
             super().initialize_build(state_args=state_args, **kwargs)
             return
 
-        start = to_json(self, return_dict=True)
+        start = to_json(self, return_dict=True, wts=_START_SPEC)
         try:
             super().initialize_build(state_args=state_args, **kwargs)
             return
         except (InitializationError, ValueError):
-            # Solver interfaces raise ValueError if there is no solution to load
-            from_json(self, sd=start)
+            # Legacy solver interfaces raise ValueError if there is no solution to load
+            from_json(self, sd=start, wts=_START_SPEC)
 
         idaeslog.getInitLogger(self.name, outlvl, tag="unit").info(
             "Initialization failed, trying again with estimated outlet states."
@@ -639,7 +655,7 @@ see property package for documentation.}""",
             super().initialize_build(state_args=state_args, **kwargs)
         except Exception:
             # Submodels may have fixed variables or deactivated constraints
-            from_json(self, sd=start)
+            from_json(self, sd=start, wts=_START_SPEC)
             raise
 
     def _get_performance_contents(self, time_point=0):

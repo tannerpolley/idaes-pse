@@ -749,6 +749,9 @@ def test_initialize_failure_restores_model():
             c.name: c.active for c in m.component_data_objects(Constraint)
         }
 
+    # Bounds should stay linked to parameters
+    m.max_temperature = Param(initialize=400, mutable=True, units=pyunits.K)
+    m.fs.unit.vap_outlet.temperature[0].setub(m.max_temperature)
     start = model_state()
     with patch.object(
         UnitModelBlockData, "initialize_build", side_effect=InitializationError
@@ -756,23 +759,62 @@ def test_initialize_failure_restores_model():
         with pytest.raises(InitializationError, match="Vap_state"):
             m.fs.unit.initialize()
     assert model_state() == start
+    m.max_temperature.set_value(369)
+    assert m.fs.unit.vap_outlet.temperature[0].ub == 369
 
 
 @pytest.mark.solver
 @pytest.mark.skipif(solver is None, reason="Solver not available")
 @pytest.mark.component
-@pytest.mark.parametrize("skip_submodels", [True, False])
-def test_initializer_retries_after_solver_error(skip_submodels):
-    flash = _benzene_toluene_flash(cubic=False, ideal=False).fs.unit
+@pytest.mark.parametrize(
+    "submodels, first, second, attempt_kept",
+    [
+        ("solve", False, True, 2),
+        ("skip", False, True, 2),
+        ("solve", False, False, 1),
+        ("fail", False, True, 1),
+        ("solve", ValueError, False, 2),
+        ("fail", ValueError, True, None),
+    ],
+)
+def test_initializer_retry(submodels, first, second, attempt_kept):
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    flash.heat_duty.unfix()
+    # Bounds should stay linked to parameters
+    m.max_temperature = Param(initialize=400, mutable=True, units=pyunits.K)
+    flash.vap_outlet.temperature[0].setub(m.max_temperature)
+    initializer = FlashInitializer()
+    if submodels == "skip":
+        initializer.get_submodel_initializer = lambda submodel: None
+    elif submodels == "fail":
+        # Leaves too few degrees of freedom when the outlet state is fixed
+        flash.split.Vap_state[0].flow_mol_phase["Vap"].fix(0.4)
+
+    # Replace the general routine, using a free variable to identify each attempt
+    outcomes = {1: first, 2: second}
+
+    def routine(self, model, copy_inlet_state=False):
+        attempt = 3 - len(outcomes)
+        model.heat_duty[0].set_value(attempt)
+        outcome = outcomes.pop(attempt)
+        if outcome is ValueError:
+            raise ValueError
+        return outcome
+
     with patch.object(
-        SingleControlVolumeUnitInitializer,
-        "initialize_main_model",
-        side_effect=[ValueError, "results"],
-    ):
-        initializer = FlashInitializer()
-        if skip_submodels:
-            initializer.get_submodel_initializer = lambda submodel: None
-        assert initializer.initialize_main_model(flash) == "results"
+        SingleControlVolumeUnitInitializer, "initialize_main_model", routine
+    ), patch("idaes.models.unit_models.flash.check_optimal_termination", bool):
+        if attempt_kept is None:
+            with pytest.raises(InitializationError, match="Vap_state"):
+                initializer.initialize_main_model(flash)
+        else:
+            results = initializer.initialize_main_model(flash)
+            assert results is (first if attempt_kept == 1 else second)
+            assert value(flash.heat_duty[0]) == attempt_kept
+
+    m.max_temperature.set_value(369)
+    assert flash.vap_outlet.temperature[0].ub == 369
 
 
 @pytest.mark.unit
