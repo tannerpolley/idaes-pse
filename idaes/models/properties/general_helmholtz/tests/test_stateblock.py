@@ -231,3 +231,114 @@ def test_misc_methods():
     assert "P" in m.fs.sb_mass.define_display_vars()
     assert "Vapor Fraction" in m.fs.sb_mass.define_display_vars()
     assert "Mass Enthalpy" in m.fs.sb_mass.define_display_vars()
+
+
+def _build_helmholtz_sb(state_vars, basis):
+    m = pyo.ConcreteModel()
+    m.fs = FlowsheetBlock()
+    m.fs.prop = HelmholtzParameterBlock(
+        pure_component="h2o", amount_basis=basis, state_vars=state_vars
+    )
+    m.fs.sb = m.fs.prop.build_state_block([0])
+    return m
+
+
+@pytest.mark.unit
+def test_initialize_ps_pu_state_args_and_hold():
+    # Each case: (state_vars, basis, flow key, var key, state value, state var name)
+    cases = [
+        (StateVars.PS, AmountBasis.MOLE, "flow_mol", "entr_mol", 10.0),
+        (StateVars.PS, AmountBasis.MASS, "flow_mass", "entr_mass", 1000.0),
+        (StateVars.PU, AmountBasis.MOLE, "flow_mol", "energy_internal_mol", 40000.0),
+        (StateVars.PU, AmountBasis.MASS, "flow_mass", "energy_internal_mass", 2.0e6),
+    ]
+    for sv, basis, flow_key, var_key, var_val in cases:
+        m = _build_helmholtz_sb(sv, basis)
+        sb = m.fs.sb[0]
+        flow = getattr(sb, flow_key)
+        var = getattr(sb, var_key)
+        p = sb.pressure
+        state = {flow_key: 5, var_key: var_val, "pressure": 200000}
+
+        # Hold: each state key is consumed once, values set and vars fixed
+        flags = m.fs.sb.initialize(hold_state=True, state_args=state)
+        assert pyo.value(flow) == pytest.approx(5)
+        assert pyo.value(var) == pytest.approx(var_val)
+        assert pyo.value(p) == pytest.approx(200000)
+        assert flow.fixed and var.fixed and p.fixed
+        # Original fixedness recorded before initialization
+        assert flags[0] == (False, False, False)
+        m.fs.sb.release_state(flags)
+        assert not flow.fixed and not var.fixed and not p.fixed
+
+        # No hold: values set, nothing fixed
+        m = _build_helmholtz_sb(sv, basis)
+        sb = m.fs.sb[0]
+        flow = getattr(sb, flow_key)
+        var = getattr(sb, var_key)
+        p = sb.pressure
+        m.fs.sb.initialize(hold_state=False, state_args=state)
+        assert pyo.value(flow) == pytest.approx(5)
+        assert pyo.value(var) == pytest.approx(var_val)
+        assert pyo.value(p) == pytest.approx(200000)
+        assert not flow.fixed and not var.fixed and not p.fixed
+
+        # Pre-fixed variables keep their value and fixedness, mixed fixedness
+        m = _build_helmholtz_sb(sv, basis)
+        sb = m.fs.sb[0]
+        flow = getattr(sb, flow_key)
+        var = getattr(sb, var_key)
+        p = sb.pressure
+        flow.value = 3.0
+        flow.fix()
+        var.value = 7.0
+        var.fix()
+        flags = m.fs.sb.initialize(hold_state=True, state_args=state)
+        assert pyo.value(flow) == pytest.approx(3)
+        assert pyo.value(var) == pytest.approx(7)
+        assert pyo.value(p) == pytest.approx(200000)
+        assert flow.fixed and var.fixed and p.fixed
+        assert flags[0] == (True, True, False)
+        m.fs.sb.release_state(flags)
+        assert flow.fixed and var.fixed and not p.fixed
+
+        # Partial state args: only pressure supplied
+        m = _build_helmholtz_sb(sv, basis)
+        sb = m.fs.sb[0]
+        flow = getattr(sb, flow_key)
+        var = getattr(sb, var_key)
+        p = sb.pressure
+        flags = m.fs.sb.initialize(hold_state=True, state_args={"pressure": 200000})
+        assert pyo.value(p) == pytest.approx(200000)
+        assert p.fixed
+        assert not flow.fixed and not var.fixed
+        assert pyo.value(flow) == pytest.approx(1)
+        m.fs.sb.release_state(flags)
+        assert not p.fixed
+
+    # Unaffected controls: pressure-enthalpy and temperature-pressure
+    m = _build_helmholtz_sb(StateVars.PH, AmountBasis.MOLE)
+    sb = m.fs.sb[0]
+    flags = m.fs.sb.initialize(
+        hold_state=True,
+        state_args={"flow_mol": 5, "enth_mol": 40000.0, "pressure": 200000},
+    )
+    assert pyo.value(sb.flow_mol) == pytest.approx(5)
+    assert pyo.value(sb.enth_mol) == pytest.approx(40000.0)
+    assert pyo.value(sb.pressure) == pytest.approx(200000)
+    assert sb.flow_mol.fixed and sb.enth_mol.fixed and sb.pressure.fixed
+    m.fs.sb.release_state(flags)
+    assert not sb.flow_mol.fixed and not sb.enth_mol.fixed and not sb.pressure.fixed
+
+    m = _build_helmholtz_sb(StateVars.TPX, AmountBasis.MOLE)
+    sb = m.fs.sb[0]
+    flags = m.fs.sb.initialize(
+        hold_state=True,
+        state_args={"flow_mol": 5, "temperature": 373.15, "pressure": 200000},
+    )
+    assert pyo.value(sb.flow_mol) == pytest.approx(5)
+    assert pyo.value(sb.temperature) == pytest.approx(373.15)
+    assert pyo.value(sb.pressure) == pytest.approx(200000)
+    assert sb.flow_mol.fixed and sb.temperature.fixed and sb.pressure.fixed
+    m.fs.sb.release_state(flags)
+    assert not sb.flow_mol.fixed and not sb.temperature.fixed and not sb.pressure.fixed
