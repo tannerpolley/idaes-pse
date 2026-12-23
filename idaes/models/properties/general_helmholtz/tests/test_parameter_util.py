@@ -512,6 +512,30 @@ def test_butane():
 
 
 @pytest.mark.unit
+def test_butane_pressure_limit():
+    # Bücker & Wagner (2006), J. Phys. Chem. Ref. Data 35, 929: the n-butane
+    # fitted data extend to 575 K and 69 MPa (69000 kPa).
+    we = butane_main(dry_run=True)
+    assert we.P_max == pytest.approx(69000.0)
+
+    # Density round trip at the pressure limit and the maximum temperature.
+    # Pressure increases monotonically with density over [1, rho_max] at this
+    # temperature, so bisect on density to find the one giving P_max.
+    T = we.T_max
+    lo, hi = 1.0, we.rho_max
+    assert we.calculate_pressure(rho=lo, T=T) < we.P_max
+    assert we.calculate_pressure(rho=hi, T=T) > we.P_max
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if we.calculate_pressure(rho=mid, T=T) < we.P_max:
+            lo = mid
+        else:
+            hi = mid
+    rho = (lo + hi) / 2
+    assert we.calculate_pressure(rho=rho, T=T) == pytest.approx(we.P_max, rel=1e-10)
+
+
+@pytest.mark.unit
 def test_isobutane():
     # Some test data from:
     #
