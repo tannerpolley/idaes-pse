@@ -252,12 +252,12 @@ class _StateBlock(StateBlock):
             elif sv == StateVars.PS and ab == AmountBasis.MOLE:
                 flags[i] = (v.flow_mol.fixed, v.entr_mol.fixed, v.pressure.fixed)
                 self._set_not_fixed(v.flow_mol, state_args, "flow_mol", hold_state)
-                self._set_not_fixed(v.entr_mol, state_args, "enth_mol", hold_state)
+                self._set_not_fixed(v.entr_mol, state_args, "entr_mol", hold_state)
                 self._set_not_fixed(v.pressure, state_args, "pressure", hold_state)
             elif sv == StateVars.PS and ab == AmountBasis.MASS:
                 flags[i] = (v.flow_mass.fixed, v.entr_mass.fixed, v.pressure.fixed)
                 self._set_not_fixed(v.flow_mass, state_args, "flow_mass", hold_state)
-                self._set_not_fixed(v.entr_mass, state_args, "enth_mass", hold_state)
+                self._set_not_fixed(v.entr_mass, state_args, "entr_mass", hold_state)
                 self._set_not_fixed(v.pressure, state_args, "pressure", hold_state)
             elif sv == StateVars.PU and ab == AmountBasis.MOLE:
                 flags[i] = (
@@ -265,27 +265,18 @@ class _StateBlock(StateBlock):
                     v.energy_internal_mol.fixed,
                     v.pressure.fixed,
                 )
+                self._set_not_fixed(v.flow_mol, state_args, "flow_mol", hold_state)
                 self._set_not_fixed(
                     v.energy_internal_mol, state_args, "energy_internal_mol", hold_state
                 )
-                self._set_not_fixed(
-                    v.energy_internal_mol, state_args, "energy_internal_mol", hold_state
-                )
-                self._set_not_fixed(
-                    v.energy_internal_mol, state_args, "energy_internal_mol", hold_state
-                )
+                self._set_not_fixed(v.pressure, state_args, "pressure", hold_state)
             elif sv == StateVars.PU and ab == AmountBasis.MASS:
                 flags[i] = (
                     v.flow_mass.fixed,
                     v.energy_internal_mass.fixed,
                     v.pressure.fixed,
                 )
-                self._set_not_fixed(
-                    v.energy_internal_mass,
-                    state_args,
-                    "energy_internal_mass",
-                    hold_state,
-                )
+                self._set_not_fixed(v.flow_mass, state_args, "flow_mass", hold_state)
                 self._set_not_fixed(
                     v.energy_internal_mass,
                     state_args,
