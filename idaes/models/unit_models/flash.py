@@ -690,11 +690,12 @@ see property package for documentation.}""",
             self.control_volume.release_state(flags, outlvl)
             super().initialize_build(state_args=state_args, **kwargs)
             return
-        except Exception as err:
+        except (InitializationError, ValueError):
             # Submodels may have fixed variables or deactivated constraints
             from_json(self, sd=start, wts=_START_SPEC)
-            if not isinstance(err, (InitializationError, ValueError)):
-                raise
+        except Exception:
+            from_json(self, sd=start, wts=_START_SPEC)
+            raise
 
         init_log.info(
             "Initialization failed, trying again with any fixed outlet temperature "
