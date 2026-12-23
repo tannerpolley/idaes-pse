@@ -28,6 +28,7 @@ from pyomo.environ import (
     value,
 )
 from pyomo.common.config import ConfigBlock, ConfigValue, In, Bool
+from pyomo.common.errors import IterationLimitError
 from pyomo.core.expr.visitor import identify_variables
 from pyomo.network import Port
 
@@ -71,58 +72,56 @@ class FlashInitializer(SingleControlVolumeUnitInitializer):
     Initializer for Flash units.
 
     This follows the general routine for units with a single control volume. If
-    that does not converge and ideal_separation is False, the routine is repeated
-    with the control volume outlet estimated from the inlet and the Separator
-    outlets estimated from the phases in the control volume outlet.
+    that does not converge and ideal_separation is False, the whole routine is
+    repeated, including any plug-ins, with the control volume outlet estimated from
+    the inlet and the Separator outlets estimated from the phases in the control
+    volume outlet.
     """
 
-    def initialize_main_model(self, model, copy_inlet_state=False):
+    def initialization_routine(
+        self,
+        model,
+        plugin_initializer_args=None,
+        copy_inlet_state=False,
+    ):
         """
         Initialization routine for Flash units.
 
         Args:
             model: Flash unit to be initialized
+            plugin_initializer_args: dict-of-dicts containing arguments to be passed
+                to plug-in Initializers. Keys should be submodel components.
             copy_inlet_state: bool (default=False). Whether to copy inlet state to
                 outlet state or not.
 
         Returns:
-            Pyomo solver results object from solve of main model
+            Pyomo solver results object
         """
+        args = (model, plugin_initializer_args, copy_inlet_state)
         if model.config.ideal_separation:
-            return super().initialize_main_model(model, copy_inlet_state)
+            return super().initialization_routine(*args)
 
         start = to_json(model, return_dict=True, wts=_START_SPEC)
-        results = None
         try:
-            results = super().initialize_main_model(model, copy_inlet_state)
+            results = super().initialization_routine(*args)
             if check_optimal_termination(results):
                 return results
-        except (InitializationError, ValueError):
-            # Legacy solver interfaces raise ValueError if there is no solution to load
+        except (InitializationError, IterationLimitError, ValueError):
+            # Legacy solver interfaces raise ValueError if there is no solution to
+            # load, and plug-ins may not be solvable if the main model did not converge
             pass
 
         self.get_logger(model).info(
             "Initialization failed, trying again with estimated outlet states."
         )
-        failed = to_json(model, return_dict=True, wts=_START_SPEC)
         from_json(model, sd=start, wts=_START_SPEC)
-        try:
-            model.control_volume.estimate_outlet_state(always_estimate=True)
-            self.initialize_control_volume(model.control_volume, copy_inlet_state)
-            for state in model.estimate_separator_outlets():
-                initializer = self.get_submodel_initializer(state)
-                if initializer is not None:
-                    initializer.initialize(state, output_level=self.get_output_level())
-            new_results = super().initialize_main_model(model, copy_inlet_state)
-            if results is None or check_optimal_termination(new_results):
-                return new_results
-        except InitializationError:
-            if results is None:
-                raise
-
-        # Initialization of any plug-ins may still recover from the first attempt
-        from_json(model, sd=failed, wts=_START_SPEC)
-        return results
+        model.control_volume.estimate_outlet_state(always_estimate=True)
+        self.initialize_control_volume(model.control_volume, copy_inlet_state)
+        for state in model.estimate_separator_outlets():
+            initializer = self.get_submodel_initializer(state)
+            if initializer is not None:
+                initializer.initialize(state, output_level=self.get_output_level())
+        return super().initialization_routine(*args)
 
 
 class FlashScaler(CustomScalerBase):

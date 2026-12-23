@@ -16,7 +16,7 @@ Authors: Jaffer Ghouse, Douglas Allan
 """
 
 from copy import deepcopy
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -34,21 +34,26 @@ from pyomo.environ import (
     Var,
 )
 from pyomo.common.config import ConfigValue
+from pyomo.common.errors import IterationLimitError
 from pyomo.network import Arc
+from pyomo.opt import SolverResults, TerminationCondition
 
 from idaes.core import (
     Component,
     declare_process_block_class,
     FlowsheetBlock,
+    FlowsheetCostingBlockData,
     LiquidPhase,
     MaterialBalanceType,
     EnergyBalanceType,
     MomentumBalanceType,
     PhysicalParameterBlock,
+    register_idaes_currency_units,
     SolidPhase,
     StateBlock,
     StateBlockData,
     UnitModelBlockData,
+    UnitModelCostingBlock,
     VaporPhase,
 )
 from idaes.models.unit_models import Product
@@ -735,6 +740,97 @@ def test_initialize_fixed_outlet_temperature():
     assert value(m.fs.unit.heat_duty[0]) == pytest.approx(16790, rel=1e-3)
 
 
+@declare_process_block_class("ConstantCosting")
+class ConstantCostingData(FlowsheetCostingBlockData):
+    def build_global_params(self):
+        register_idaes_currency_units()
+        self.base_currency = pyunits.USD_2018
+        self.base_period = pyunits.year
+
+    def build_process_costs(self):
+        pass
+
+    def initialize_build(self):
+        pass
+
+
+def _add_costing(m):
+    def constant_cost(blk):
+        blk.capital_cost = Var(initialize=1, units=pyunits.USD_2018)
+        blk.capital_cost_eq = Constraint(
+            expr=blk.capital_cost == 1000 * pyunits.USD_2018
+        )
+
+    m.fs.costing = ConstantCosting()
+    m.fs.unit.costing = UnitModelCostingBlock(
+        flowsheet_costing_block=m.fs.costing, costing_method=constant_cost
+    )
+    m.fs.unit.initialization_order.append(m.fs.unit.costing)
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+@pytest.mark.parametrize(
+    "solver_name, always_estimate, feed, benzene, outlet, heat_duty",
+    [
+        (
+            "ipopt",
+            False,
+            438.6153003776807,
+            0.24347576979221425,
+            350.3124829033438,
+            -46031.97,
+        ),
+        (
+            "ipopt_v2",
+            True,
+            428.5196955600072,
+            0.5995507453885485,
+            348.9838003440585,
+            -42509.44,
+        ),
+    ],
+)
+def test_initialize_no_vapor_with_costing(
+    solver_name, always_estimate, feed, benzene, outlet, heat_duty
+):
+    # The outlet is a subcooled liquid. The Jacobian is close to singular without any
+    # vapor, so solving again with costing may fail from a converged point.
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    flash.inlet.temperature.fix(feed)
+    flash.inlet.mole_frac_comp[0, "benzene"].fix(benzene)
+    flash.inlet.mole_frac_comp[0, "toluene"].fix(1 - benzene)
+    flash.heat_duty.unfix()
+    flash.vap_outlet.temperature.fix(outlet)
+    _add_costing(m)
+    assert degrees_of_freedom(m) == 0
+
+    initializer = flash.default_initializer(
+        solver=solver_name, always_estimate_states=always_estimate
+    )
+    initializer.add_submodel_initializer(
+        flash.costing, BlockTriangularizationInitializer()
+    )
+    initializer.initialize(flash)
+
+    liquid = flash.split.Liq_state[0]
+    assert value(liquid.temperature_bubble) > outlet + 10
+    assert abs(value(flash.vap_outlet.flow_mol[0])) < 1e-5
+    assert value(flash.liq_outlet.flow_mol[0]) == pytest.approx(1, abs=1e-5)
+    for j in ("benzene", "toluene"):
+        assert value(liquid.mole_frac_comp[j]) == pytest.approx(
+            value(flash.inlet.mole_frac_comp[0, j]), abs=1e-5
+        )
+    assert value(flash.control_volume.enthalpy_balances[0].body) == pytest.approx(
+        0, abs=0.01
+    )
+    assert value(flash.heat_duty[0]) == pytest.approx(heat_duty, rel=1e-5)
+    assert flash.costing.capital_cost_eq.active
+    assert value(flash.costing.capital_cost) == pytest.approx(1000)
+
+
 @pytest.mark.solver
 @pytest.mark.skipif(solver is None, reason="Solver not available")
 @pytest.mark.component
@@ -763,21 +859,20 @@ def test_initialize_failure_restores_model():
     assert m.fs.unit.vap_outlet.temperature[0].ub == 369
 
 
+def _solver_results(optimal):
+    results = SolverResults()
+    results.solver.termination_condition = (
+        TerminationCondition.optimal if optimal else TerminationCondition.infeasible
+    )
+    return results
+
+
 @pytest.mark.solver
 @pytest.mark.skipif(solver is None, reason="Solver not available")
 @pytest.mark.component
-@pytest.mark.parametrize(
-    "submodels, first, second, attempt_kept",
-    [
-        ("solve", False, True, 2),
-        ("skip", False, True, 2),
-        ("solve", False, False, 1),
-        ("fail", False, True, 1),
-        ("solve", ValueError, False, 2),
-        ("fail", ValueError, True, None),
-    ],
-)
-def test_initializer_retry(submodels, first, second, attempt_kept):
+@pytest.mark.parametrize("submodels", ["solve", "skip", "fail"])
+@pytest.mark.parametrize("first", [False, ValueError])
+def test_initializer_retry(submodels, first):
     m = _benzene_toluene_flash(cubic=False, ideal=False)
     flash = m.fs.unit
     flash.heat_duty.unfix()
@@ -791,30 +886,71 @@ def test_initializer_retry(submodels, first, second, attempt_kept):
         # Leaves too few degrees of freedom when the outlet state is fixed
         flash.split.Vap_state[0].flow_mol_phase["Vap"].fix(0.4)
 
-    # Replace the general routine, using a free variable to identify each attempt
-    outcomes = {1: first, 2: second}
+    # Replace the general routine, recording the starting point of each attempt
+    outcomes = [first, True]
+    starts = []
 
     def routine(self, model, copy_inlet_state=False):
-        attempt = 3 - len(outcomes)
-        model.heat_duty[0].set_value(attempt)
-        outcome = outcomes.pop(attempt)
+        starts.append(model.heat_duty[0].value)
+        model.heat_duty[0].set_value(1000)
+        outcome = outcomes.pop(0)
         if outcome is ValueError:
             raise ValueError
-        return outcome
+        return _solver_results(outcome)
 
+    start = flash.heat_duty[0].value
     with patch.object(
         SingleControlVolumeUnitInitializer, "initialize_main_model", routine
-    ), patch("idaes.models.unit_models.flash.check_optimal_termination", bool):
-        if attempt_kept is None:
+    ):
+        if submodels == "fail":
             with pytest.raises(InitializationError, match="Vap_state"):
-                initializer.initialize_main_model(flash)
+                initializer.initialization_routine(flash)
+            assert starts == [start]
         else:
-            results = initializer.initialize_main_model(flash)
-            assert results is (first if attempt_kept == 1 else second)
-            assert value(flash.heat_duty[0]) == attempt_kept
+            assert check_optimal_termination(initializer.initialization_routine(flash))
+            assert starts == [start, start]
 
     m.max_temperature.set_value(369)
     assert flash.vap_outlet.temperature[0].ub == 369
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "plugin_results, full_results, attempts",
+    [
+        ([None], [True], 1),
+        ([None, None], [False, True], 2),
+        ([IterationLimitError, None], [True], 2),
+        ([InitializationError, None], [True], 2),
+    ],
+)
+def test_initializer_includes_plugins_in_each_attempt(
+    plugin_results, full_results, attempts
+):
+    # Solving with plug-ins may recover if the main model does not converge, so
+    # this should not be replaced by estimates of the outlet states
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    _add_costing(m)
+    plugin = MagicMock()
+    plugin.plugin_initialize.side_effect = plugin_results
+    initializer = FlashInitializer()
+    initializer.initialize_control_volume = MagicMock()
+    initializer.add_submodel_initializer(flash.costing, plugin)
+    initializer.get_submodel_initializer = initializer.submodel_initializers.get
+
+    with patch.object(
+        SingleControlVolumeUnitInitializer,
+        "initialize_main_model",
+        return_value=_solver_results(False),
+    ) as main, patch.object(
+        SingleControlVolumeUnitInitializer,
+        "solve_full_model",
+        side_effect=[_solver_results(r) for r in full_results],
+    ):
+        assert check_optimal_termination(initializer.initialization_routine(flash))
+    assert main.call_count == attempts
+    assert plugin.plugin_initialize.call_count == attempts
 
 
 @pytest.mark.unit
@@ -822,11 +958,11 @@ def test_initializer_does_not_retry_ideal_separation():
     flash = _benzene_toluene_flash(cubic=False, ideal=True).fs.unit
     with patch.object(
         SingleControlVolumeUnitInitializer,
-        "initialize_main_model",
+        "initialization_routine",
         side_effect=InitializationError,
     ) as routine:
         with pytest.raises(InitializationError):
-            FlashInitializer().initialize_main_model(flash)
+            FlashInitializer().initialization_routine(flash)
     routine.assert_called_once()
 
 
