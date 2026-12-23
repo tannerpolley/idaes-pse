@@ -26,6 +26,7 @@ from pyomo.environ import (
     value,
     units as pyunits,
 )
+from pyomo.network import Arc
 
 from idaes.core import (
     Component,
@@ -37,6 +38,7 @@ from idaes.core import (
     SolidPhase,
     VaporPhase,
 )
+from idaes.models.unit_models import Product
 from idaes.models.unit_models.flash import EnergySplittingType, Flash, FlashScaler
 from idaes.models.properties.activity_coeff_models.BTX_activity_coeff_VLE import (
     BTXParameterBlock,
@@ -45,7 +47,11 @@ from idaes.models.properties import iapws95
 from idaes.models.properties.modular_properties import GenericParameterBlock
 from idaes.models.properties.modular_properties.eos.ideal import Ideal
 from idaes.models.properties.modular_properties.phase_equil import SmoothVLE
-from idaes.models.properties.modular_properties.state_definitions import FpcTP
+from idaes.models.properties.modular_properties.state_definitions import (
+    FcTP,
+    FpcTP,
+    FTPx,
+)
 from idaes.models.properties.modular_properties.examples.BT_ideal import (
     configuration as BTIdeal_config,
 )
@@ -321,6 +327,112 @@ def test_default_outlets_solid_balance(phases):
             assert value(
                 port.flow_mol_phase_comp[0, name, f"{name}_comp"]
             ) == pytest.approx(expected, abs=1e-6)
+
+
+_TWO_LIQUIDS = {"aq": (LiquidPhase, ["A", "B"]), "org": (LiquidPhase, ["B"])}
+
+
+def _component_state_params(phases, state_definition, flow_name):
+    """Property parameters for components A and B with a chosen state definition."""
+    return GenericParameterBlock(
+        components={"A": {"type": Component}, "B": {"type": Component}},
+        phases={
+            name: {
+                "type": phase_type,
+                "equation_of_state": Ideal,
+                "component_list": component_list,
+            }
+            for name, (phase_type, component_list) in phases.items()
+        },
+        base_units={
+            "time": pyunits.s,
+            "length": pyunits.m,
+            "mass": pyunits.kg,
+            "amount": pyunits.mol,
+            "temperature": pyunits.K,
+        },
+        state_definition=state_definition,
+        state_bounds={
+            flow_name: (0, 1, 100, pyunits.mol / pyunits.s),
+            "temperature": (273.15, 300, 500, pyunits.K),
+            "pressure": (5e4, 1e5, 1e6, pyunits.Pa),
+        },
+        pressure_ref=(1e5, pyunits.Pa),
+        temperature_ref=(300, pyunits.K),
+    )
+
+
+def _component_state_flash(phases, state_definition, flow_name, phase_outlet_map=None):
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.params = _component_state_params(phases, state_definition, flow_name)
+    m.fs.unit = Flash(
+        property_package=m.fs.params,
+        phase_outlet_map=phase_outlet_map,
+        energy_balance_type=EnergyBalanceType.none,
+    )
+    return m
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "state_definition, flow_name", [(FcTP, "flow_mol_comp"), (FTPx, "flow_mol")]
+)
+@pytest.mark.parametrize("phase_type", [LiquidPhase, VaporPhase])
+def test_ideal_shared_default_outlet_rejected(phase_type, state_definition, flow_name):
+    phases = {"p1": (phase_type, ["A", "B"]), "p2": (phase_type, ["B"])}
+    with pytest.raises(ConfigurationError, match="Set phase_outlet_map"):
+        _component_state_flash(phases, state_definition, flow_name)
+
+
+@pytest.mark.unit
+def test_ideal_shared_default_outlet_with_phase_flows():
+    m = _component_state_flash(_TWO_LIQUIDS, FpcTP, "flow_mol_phase_comp")
+    state = m.fs.unit.control_volume.properties_out[0]
+    liquid = m.fs.unit.liq_outlet.flow_mol_phase_comp
+    for i, (p, j) in enumerate([("aq", "A"), ("aq", "B"), ("org", "B")], start=1):
+        state.flow_mol_phase_comp[p, j].set_value(i)
+        assert value(liquid[0, p, j]) == i
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+def test_two_liquid_outlet_map_balance_with_connected_units():
+    m = _component_state_flash(
+        _TWO_LIQUIDS, FcTP, "flow_mol_comp", {"aq": "raffinate", "org": "extract"}
+    )
+    flash = m.fs.unit
+    m.fs.single = _component_state_params(
+        {"Liq": (LiquidPhase, ["A", "B"])}, FcTP, "flow_mol_comp"
+    )
+    for name in ("raffinate", "extract"):
+        product = Product(property_package=m.fs.single)
+        m.fs.add_component(f"{name}_product", product)
+        arc = Arc(source=getattr(flash, name), destination=product.inlet)
+        m.fs.add_component(f"{name}_arc", arc)
+    TransformationFactory("network.expand_arcs").apply_to(m)
+
+    flash.inlet.flow_mol_comp[0, "A"].fix(7.5)
+    flash.inlet.flow_mol_comp[0, "B"].fix(2.5)
+    flash.inlet.temperature.fix(350)
+    flash.inlet.pressure.fix(1e5)
+    flash.deltaP.fix(0)
+    flash.control_volume.properties_out[0].temperature.fix(350)
+    # The property package leaves the distribution of B between liquids free.
+    flash.control_volume.properties_in[0].flow_mol_phase["org"].fix(2)
+    flash.control_volume.properties_out[0].flow_mol_phase["org"].fix(2)
+
+    assert degrees_of_freedom(m) == 0
+    assert check_optimal_termination(solver.solve(m))
+
+    for name, expected in (
+        ("raffinate", {"A": 7.5, "B": 0.5}),
+        ("extract", {"A": 0, "B": 2}),
+    ):
+        inlet = getattr(m.fs, f"{name}_product").inlet
+        for j, flow in expected.items():
+            assert value(inlet.flow_mol_comp[0, j]) == pytest.approx(flow, abs=1e-6)
 
 
 @pytest.mark.unit

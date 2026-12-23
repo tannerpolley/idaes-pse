@@ -226,8 +226,9 @@ or the stream-table labels Inlet and Units (case-insensitive),
 **Valid values:** {
 **None** - vapor phases leave through vap_outlet and all other phases through
 liq_outlet. Not supported for non-ideal separation if either outlet would
-have no phase, for a solid phase without a vapor phase, nor for ideal separation
-of more than two phases,
+have no phase, for a solid phase without a vapor phase, for ideal separation
+of two liquid or two vapor phases with port members that are not indexed by
+phase, nor for ideal separation of more than two phases,
 **dict** - keys of phase names and values of outlet names,
 e.g. {"Vap": "vap_outlet", "Liq": "liq_outlet", "Sol": "sol_outlet"}.}""",
         ),
@@ -334,10 +335,21 @@ see property package for documentation.}""",
                 for p in phases
             }
             outlet_list = ["Vap", "Liq"]
-            used = set(split_map.values())
-            if (not self.config.ideal_separation and len(used) < 2) or (
-                "Vap" not in used
-                and any(params.get_phase(p).is_solid_phase() for p in phases)
+            # Ideal separation reads one phase per outlet for port members that
+            # are not indexed by phase, so sharing an outlet would lose flow.
+            port_members = self.control_volume.properties_out[
+                self.flowsheet().time.first()
+            ].define_port_members()
+            if len(set(split_map.values())) < 2 and (
+                not self.config.ideal_separation
+                or any(params.get_phase(p).is_solid_phase() for p in phases)
+                or (
+                    len(phases) > 1
+                    and any(
+                        "phase" not in name
+                        for name in set(port_members) - {"temperature", "pressure"}
+                    )
+                )
             ):
                 raise ConfigurationError(
                     f"{self.name} property package phases {list(phases)} do not "
