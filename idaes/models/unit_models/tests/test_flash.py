@@ -25,6 +25,7 @@ from pyomo.environ import (
     ComponentMap,
     Block,
     ConcreteModel,
+    Constraint,
     Expression,
     Param,
     TransformationFactory,
@@ -47,6 +48,7 @@ from idaes.core import (
     SolidPhase,
     StateBlock,
     StateBlockData,
+    UnitModelBlockData,
     VaporPhase,
 )
 from idaes.models.unit_models import Product
@@ -626,8 +628,7 @@ def test_initialize_non_ideal_separation(cubic, momentum_balance, legacy):
     if legacy:
         m.fs.unit.initialize()
     else:
-        initializer = m.fs.unit.default_initializer(always_estimate_states=True)
-        initializer.initialize(m.fs.unit)
+        m.fs.unit.default_initializer().initialize(m.fs.unit)
     assert degrees_of_freedom(m) == 0
     assert check_optimal_termination(solver.solve(m))
 
@@ -655,11 +656,12 @@ def test_estimate_separator_outlets():
     mixed.mole_frac_phase_comp["Liq", "benzene"].set_value(0.4)
     mixed.mole_frac_phase_comp["Liq", "toluene"].set_value(0.6)
     flash.split.Liq_state[0].temperature.fix(355)
-    flash.split.Vap_state[0].flow_mol.set_value(7)
 
-    # No material reaches the vapor outlet, so it should be left alone
-    assert flash.estimate_separator_outlets() == [flash.split.Liq_state]
-    assert value(flash.split.Vap_state[0].flow_mol) == 7
+    assert flash.estimate_separator_outlets() == [
+        flash.split.Vap_state,
+        flash.split.Liq_state,
+    ]
+    assert value(flash.split.Vap_state[0].flow_mol) == 1e-8
     liquid = flash.split.Liq_state[0]
     assert value(liquid.flow_mol) == 2
     assert value(liquid.mole_frac_comp["benzene"]) == 0.4
@@ -669,6 +671,16 @@ def test_estimate_separator_outlets():
 
     ideal = _benzene_toluene_flash(cubic=False, ideal=True)
     assert ideal.fs.unit.estimate_separator_outlets() == []
+
+
+@pytest.mark.unit
+def test_estimate_separator_outlets_missing_property():
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    with patch(
+        "idaes.models.unit_models.flash._outlet_guess", return_value=None
+    ) as guess:
+        assert m.fs.unit.estimate_separator_outlets() == []
+    guess.assert_called()
 
 
 @pytest.mark.unit
@@ -699,30 +711,68 @@ def test_outlet_guess():
     assert _outlet_guess(mixed, "enth_mol", None, ["Liq"]) is None
 
 
-@pytest.mark.unit
-def test_initializer_without_submodel_initializer():
-    flash = _benzene_toluene_flash(cubic=False, ideal=False).fs.unit
-    flash.control_volume.properties_out[0].flow_mol_phase["Liq"].set_value(2)
-    with patch.object(FlashInitializer, "get_submodel_initializer", return_value=None):
-        FlashInitializer().initialize_control_volume(flash.control_volume)
-    assert value(flash.split.Liq_state[0].flow_mol) == 2
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+def test_initialize_fixed_outlet_temperature():
+    # The control volume outlet is estimated at the feed temperature, so using it
+    # to estimate the Separator outlets first would prevent convergence
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.params = GenericParameterBlock(**BTIdeal_config)
+    m.fs.unit = Flash(property_package=m.fs.params, ideal_separation=False)
+    m.fs.unit.inlet.flow_mol.fix(1)
+    m.fs.unit.inlet.mole_frac_comp.fix(0.5)
+    m.fs.unit.inlet.temperature.fix(350)
+    m.fs.unit.inlet.pressure.fix(101325)
+    m.fs.unit.deltaP.fix(0)
+    m.fs.unit.vap_outlet.temperature.fix(368)
+    assert degrees_of_freedom(m) == 0
+
+    initializer = m.fs.unit.default_initializer(always_estimate_states=True)
+    initializer.initialize(m.fs.unit)
+    assert value(m.fs.unit.vap_outlet.flow_mol[0]) == pytest.approx(0.39612, rel=1e-4)
+    assert value(m.fs.unit.heat_duty[0]) == pytest.approx(16790, rel=1e-3)
 
 
-@pytest.mark.unit
-def test_initialize_failure():
-    flash = _benzene_toluene_flash(cubic=False, ideal=True).fs.unit
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+def test_initialize_failure_restores_model():
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    # Initializing an outlet with this fixed leaves too few degrees of freedom
+    m.fs.unit.split.Vap_state[0].flow_mol_phase["Vap"].fix(0.4)
+    m.fs.unit.heat_duty.unfix()
+
+    def model_state():
+        return {v.name: (v.fixed, v.value) for v in m.component_data_objects(Var)}, {
+            c.name: c.active for c in m.component_data_objects(Constraint)
+        }
+
+    start = model_state()
     with patch.object(
-        type(flash.control_volume), "initialize", return_value={}
-    ), patch.object(type(flash.control_volume), "release_state") as release, patch(
-        "idaes.models.unit_models.flash.get_solver"
-    ), patch(
-        "idaes.models.unit_models.flash.check_optimal_termination", return_value=False
-    ), patch(
-        "idaes.models.unit_models.flash.idaeslog.condition", return_value="failed"
+        UnitModelBlockData, "initialize_build", side_effect=InitializationError
     ):
-        with pytest.raises(InitializationError, match="failed to initialize"):
-            flash.initialize()
-    release.assert_called_once()
+        with pytest.raises(InitializationError, match="Vap_state"):
+            m.fs.unit.initialize()
+    assert model_state() == start
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+@pytest.mark.parametrize("skip_submodels", [True, False])
+def test_initializer_retries_after_solver_error(skip_submodels):
+    flash = _benzene_toluene_flash(cubic=False, ideal=False).fs.unit
+    with patch.object(
+        SingleControlVolumeUnitInitializer,
+        "initialize_main_model",
+        side_effect=[ValueError, "results"],
+    ):
+        initializer = FlashInitializer()
+        if skip_submodels:
+            initializer.get_submodel_initializer = lambda submodel: None
+        assert initializer.initialize_main_model(flash) == "results"
 
 
 @pytest.mark.unit
