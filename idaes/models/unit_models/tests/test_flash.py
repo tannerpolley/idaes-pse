@@ -719,25 +719,72 @@ def test_outlet_guess():
 @pytest.mark.solver
 @pytest.mark.skipif(solver is None, reason="Solver not available")
 @pytest.mark.component
-def test_initialize_fixed_outlet_temperature():
-    # The control volume outlet is estimated at the feed temperature, so using it
-    # to estimate the Separator outlets first would prevent convergence
-    m = ConcreteModel()
-    m.fs = FlowsheetBlock(dynamic=False)
-    m.fs.params = GenericParameterBlock(**BTIdeal_config)
-    m.fs.unit = Flash(property_package=m.fs.params, ideal_separation=False)
-    m.fs.unit.inlet.flow_mol.fix(1)
-    m.fs.unit.inlet.mole_frac_comp.fix(0.5)
-    m.fs.unit.inlet.temperature.fix(350)
-    m.fs.unit.inlet.pressure.fix(101325)
-    m.fs.unit.deltaP.fix(0)
+@pytest.mark.parametrize("method", ["legacy", "default", "always_estimate"])
+@pytest.mark.parametrize(
+    "legacy_package, feed_temperature", [(False, 350), (True, 350), (True, 385)]
+)
+def test_initialize_fixed_outlet_temperature(legacy_package, feed_temperature, method):
+    # The feed is a subcooled liquid or superheated vapor, but there are two phases
+    # at the outlet temperature
+    if legacy_package:
+        m = _benzene_toluene_flash(cubic=False, ideal=False)
+    else:
+        m = ConcreteModel()
+        m.fs = FlowsheetBlock(dynamic=False)
+        m.fs.params = GenericParameterBlock(**BTIdeal_config)
+        m.fs.unit = Flash(property_package=m.fs.params, ideal_separation=False)
+        m.fs.unit.inlet.flow_mol.fix(1)
+        m.fs.unit.inlet.mole_frac_comp.fix(0.5)
+        m.fs.unit.inlet.pressure.fix(101325)
+        m.fs.unit.deltaP.fix(0)
+    m.fs.unit.inlet.temperature.fix(feed_temperature)
+    m.fs.unit.heat_duty.unfix()
     m.fs.unit.vap_outlet.temperature.fix(368)
     assert degrees_of_freedom(m) == 0
 
-    initializer = m.fs.unit.default_initializer(always_estimate_states=True)
-    initializer.initialize(m.fs.unit)
+    if method == "legacy":
+        m.fs.unit.initialize()
+    else:
+        initializer = m.fs.unit.default_initializer(
+            always_estimate_states=method == "always_estimate"
+        )
+        initializer.initialize(m.fs.unit)
+        assert initializer.config.always_estimate_states == (
+            method == "always_estimate"
+        )
+
+    assert degrees_of_freedom(m) == 0
     assert value(m.fs.unit.vap_outlet.flow_mol[0]) == pytest.approx(0.39612, rel=1e-4)
-    assert value(m.fs.unit.heat_duty[0]) == pytest.approx(16790, rel=1e-3)
+    assert value(m.fs.unit.vap_outlet.mole_frac_comp[0, "benzene"]) == pytest.approx(
+        0.63398, rel=1e-4
+    )
+    assert value(m.fs.unit.liq_outlet.temperature[0]) == pytest.approx(368, rel=1e-6)
+
+
+@pytest.mark.unit
+def test_estimate_outlet_temperature():
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    mixed = flash.control_volume.properties_out[0].temperature
+    mixed.set_value(360)
+    assert flash.estimate_outlet_temperature() == []
+
+    flash.liq_outlet.temperature.fix(368)
+    assert flash.estimate_outlet_temperature() == [mixed]
+    assert value(mixed) == 368
+    assert not mixed.fixed
+
+    mixed.fix(365)
+    assert flash.estimate_outlet_temperature() == []
+    assert value(mixed) == 365
+
+    # Outlet temperatures are not equal with other energy splitting types
+    mixed.unfix()
+    flash.config.energy_split_basis = EnergySplittingType.enthalpy_split
+    assert flash.estimate_outlet_temperature() == []
+
+    ideal = _benzene_toluene_flash(cubic=False, ideal=True).fs.unit
+    assert ideal.estimate_outlet_temperature() == []
 
 
 @declare_process_block_class("ConstantCosting")
@@ -859,6 +906,20 @@ def test_initialize_failure_restores_model():
     assert m.fs.unit.vap_outlet.temperature[0].ub == 369
 
 
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+def test_initialize_unreachable_heat_duty():
+    # This would need an outlet temperature above the upper bound
+    m = _benzene_toluene_flash(cubic=True, ideal=False)
+    m.fs.unit.heat_duty.fix(1e6)
+    start = {v.name: (v.fixed, v.value) for v in m.component_data_objects(Var)}
+    with pytest.raises(InitializationError, match="fs.unit failed to initialize"):
+        m.fs.unit.initialize()
+    end = {v.name: (v.fixed, v.value) for v in m.component_data_objects(Var)}
+    assert end == start
+
+
 def _solver_results(optimal):
     results = SolverResults()
     results.solver.termination_condition = (
@@ -879,7 +940,7 @@ def test_initializer_retry(submodels, first):
     # Bounds should stay linked to parameters
     m.max_temperature = Param(initialize=400, mutable=True, units=pyunits.K)
     flash.vap_outlet.temperature[0].setub(m.max_temperature)
-    initializer = FlashInitializer()
+    initializer = FlashInitializer(always_estimate_states=True)
     if submodels == "skip":
         initializer.get_submodel_initializer = lambda submodel: None
     elif submodels == "fail":
@@ -891,14 +952,14 @@ def test_initializer_retry(submodels, first):
     starts = []
 
     def routine(self, model, copy_inlet_state=False):
-        starts.append(model.heat_duty[0].value)
+        starts.append((model.heat_duty[0].value, self.config.always_estimate_states))
         model.heat_duty[0].set_value(1000)
         outcome = outcomes.pop(0)
         if outcome is ValueError:
             raise ValueError
         return _solver_results(outcome)
 
-    start = flash.heat_duty[0].value
+    start = (flash.heat_duty[0].value, True)
     with patch.object(
         SingleControlVolumeUnitInitializer, "initialize_main_model", routine
     ):
@@ -908,8 +969,9 @@ def test_initializer_retry(submodels, first):
             assert starts == [start]
         else:
             assert check_optimal_termination(initializer.initialization_routine(flash))
-            assert starts == [start, start]
+            assert starts == [start, (start[0], False)]
 
+    assert initializer.config.always_estimate_states
     m.max_temperature.set_value(369)
     assert flash.vap_outlet.temperature[0].ub == 369
 

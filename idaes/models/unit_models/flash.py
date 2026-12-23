@@ -44,6 +44,7 @@ from idaes.core import (
 )
 from idaes.core.initialization import SingleControlVolumeUnitInitializer
 from idaes.core.scaling import CustomScalerBase
+from idaes.core.solvers import get_solver
 from idaes.models.unit_models.separator import (
     Separator,
     SplittingType,
@@ -74,8 +75,8 @@ class FlashInitializer(SingleControlVolumeUnitInitializer):
     This follows the general routine for units with a single control volume. If
     that does not converge and ideal_separation is False, the whole routine is
     repeated, including any plug-ins, with the control volume outlet estimated from
-    the inlet and the Separator outlets estimated from the phases in the control
-    volume outlet.
+    the inlet and any fixed outlet temperature, and the Separator outlets estimated
+    from the phases in the control volume outlet.
     """
 
     def initialization_routine(
@@ -116,12 +117,19 @@ class FlashInitializer(SingleControlVolumeUnitInitializer):
         )
         from_json(model, sd=start, wts=_START_SPEC)
         model.control_volume.estimate_outlet_state(always_estimate=True)
-        self.initialize_control_volume(model.control_volume, copy_inlet_state)
-        for state in model.estimate_separator_outlets():
-            initializer = self.get_submodel_initializer(state)
-            if initializer is not None:
-                initializer.initialize(state, output_level=self.get_output_level())
-        return super().initialization_routine(*args)
+        model.estimate_outlet_temperature()
+        # Keep these estimates when the general routine is repeated
+        always_estimate = self.config.always_estimate_states
+        self.config.always_estimate_states = False
+        try:
+            self.initialize_control_volume(model.control_volume, copy_inlet_state)
+            for state in model.estimate_separator_outlets():
+                initializer = self.get_submodel_initializer(state)
+                if initializer is not None:
+                    initializer.initialize(state, output_level=self.get_output_level())
+            return super().initialization_routine(*args)
+        finally:
+            self.config.always_estimate_states = always_estimate
 
 
 class FlashScaler(CustomScalerBase):
@@ -572,6 +580,31 @@ see property package for documentation.}""",
         ):
             self.deltaP = Reference(self.control_volume.deltaP[:])
 
+    def estimate_outlet_temperature(self):
+        """
+        Set the control volume outlet temperature to any fixed outlet temperature.
+
+        This applies if the temperatures are equal and are state variables. Fixed
+        variables are not changed.
+
+        Returns:
+            list of control volume outlet temperatures with estimated values.
+        """
+        estimated = []
+        if (
+            not self.config.ideal_separation
+            and self.config.energy_split_basis == EnergySplittingType.equal_temperature
+        ):
+            for o in self.split.config.outlet_list:
+                for t, state in getattr(self.split, o + "_state").items():
+                    outlet = state.define_state_vars().get("temperature")
+                    if outlet is not None and outlet.fixed:
+                        mixed = self.control_volume.properties_out[t].temperature
+                        if not mixed.fixed:
+                            mixed.set_value(outlet)
+                            estimated.append(mixed)
+        return estimated
+
     def estimate_separator_outlets(self):
         """
         Estimate the state of each Separator outlet from the phases routed to it.
@@ -647,11 +680,24 @@ see property package for documentation.}""",
             "Initialization failed, trying again with estimated outlet states."
         )
         try:
+            # Control volumes always estimate outlet variables that are not fixed
+            temperatures = self.estimate_outlet_temperature()
+            for v in temperatures:
+                v.fix()
             flags = self.control_volume.initialize(state_args=state_args, **kwargs)
+            for v in temperatures:
+                v.unfix()
             for state in self.estimate_separator_outlets():
                 state.initialize(**kwargs)
+            solve_log = idaeslog.getSolveLogger(self.name, outlvl, tag="unit")
+            with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
+                results = get_solver(solver, optarg).solve(self, tee=slc.tee)
             self.control_volume.release_state(flags, outlvl)
-            super().initialize_build(state_args=state_args, **kwargs)
+            if not check_optimal_termination(results):
+                raise InitializationError(
+                    f"{self.name} failed to initialize successfully. Please check "
+                    f"the output logs for more information."
+                )
         except Exception:
             # Submodels may have fixed variables or deactivated constraints
             from_json(self, sd=start, wts=_START_SPEC)
