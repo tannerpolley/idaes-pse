@@ -21,6 +21,7 @@ Model Structure
 The core Flash unit model consists of a single ControlVolume0DBlock (named control_volume) with one Inlet Port (named inlet) connected to a Separator unit model with two outlet Ports named 'vap_outlet' and 'liq_outlet' by default. The Flash model utilizes the separator unit model in IDAES to split the outlets by phase flows to the liquid and vapor outlets respectively.
 
 For a property package with additional phases or custom outlet names, set `phase_outlet_map` to a dictionary mapping every phase to an outlet name, for example `{"Vap": "vap_outlet", "Liq": "liq_outlet", "Sol": "sol_outlet"}`. Ideal separation requires one distinct outlet per phase.
+Without `phase_outlet_map`, vapor phases leave through 'vap_outlet' and all other phases, including solids, leave through 'liq_outlet'. Non-ideal separation without `phase_outlet_map` requires at least one phase for each of these outlets, so a property package that combines vapor and liquid in a single phase is not supported. A property package with a solid phase and no vapor phase must specify `phase_outlet_map`.
 Outlet names must be valid Python identifiers that do not start with an underscore
 or match a Python keyword. Flash attribute names (such as ``heat_duty`` and
 ``split``) and the stream-table labels ``Inlet`` and ``Units`` are reserved.
@@ -95,9 +96,9 @@ When `ideal_separation` is False, Flash adds `split_fraction_eq` to fix phase ro
 
 * If `phase_outlet_map` is None:
 
-`split_fraction_eq(t, o)`:
+`split_fraction_eq(t, p)`, for every phase `p`, where `o(p)` is `Vap` for vapor phases and `Liq` for all other phases:
 
-.. math:: \phi_{t, o, o} = 1
+.. math:: \phi_{t, o(p), p} = 1
 
 * If `phase_outlet_map` is specified, for every outlet `o` to which phase `p` is not mapped (with the Separator's sum constraint routing each phase to its mapped outlet):
 

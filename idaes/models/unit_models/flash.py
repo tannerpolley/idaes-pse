@@ -225,7 +225,9 @@ or the stream-table labels Inlet and Units (case-insensitive),
 **default** - None.
 **Valid values:** {
 **None** - vapor phases leave through vap_outlet and all other phases through
-liq_outlet,
+liq_outlet. Not supported for non-ideal separation if either outlet would
+have no phase, for a solid phase without a vapor phase, nor for ideal separation
+of more than two phases,
 **dict** - keys of phase names and values of outlet names,
 e.g. {"Vap": "vap_outlet", "Liq": "liq_outlet", "Sol": "sol_outlet"}.}""",
         ),
@@ -332,6 +334,17 @@ see property package for documentation.}""",
                 for p in phases
             }
             outlet_list = ["Vap", "Liq"]
+            used = set(split_map.values())
+            if (not self.config.ideal_separation and len(used) < 2) or (
+                "Vap" not in used
+                and any(params.get_phase(p).is_solid_phase() for p in phases)
+            ):
+                raise ConfigurationError(
+                    f"{self.name} property package phases {list(phases)} do not "
+                    "supply both default outlets, vap_outlet and liq_outlet. Set "
+                    "phase_outlet_map to assign each phase to an outlet, or use a "
+                    "property package with separate vapor and liquid phases."
+                )
         else:
             if set(split_map) != set(phases):
                 raise ConfigurationError(
@@ -377,11 +390,11 @@ see property package for documentation.}""",
         if not self.config.ideal_separation:
             if self.config.phase_outlet_map is None:
 
-                def split_frac_rule(b, t, o):
-                    return b.split.split_fraction[t, o, o] == 1
+                def split_frac_rule(b, t, p):
+                    return b.split.split_fraction[t, split_map[p], p] == 1
 
                 self.split_fraction_eq = Constraint(
-                    self.flowsheet().time, self.split.outlet_idx, rule=split_frac_rule
+                    self.flowsheet().time, phases, rule=split_frac_rule
                 )
             else:
                 # The sum constraint sends each phase to its mapped outlet.

@@ -28,11 +28,14 @@ from pyomo.environ import (
 )
 
 from idaes.core import (
+    Component,
     FlowsheetBlock,
+    LiquidPhase,
     MaterialBalanceType,
     EnergyBalanceType,
     MomentumBalanceType,
     SolidPhase,
+    VaporPhase,
 )
 from idaes.models.unit_models.flash import EnergySplittingType, Flash, FlashScaler
 from idaes.models.properties.activity_coeff_models.BTX_activity_coeff_VLE import (
@@ -40,7 +43,9 @@ from idaes.models.properties.activity_coeff_models.BTX_activity_coeff_VLE import
 )
 from idaes.models.properties import iapws95
 from idaes.models.properties.modular_properties import GenericParameterBlock
+from idaes.models.properties.modular_properties.eos.ideal import Ideal
 from idaes.models.properties.modular_properties.phase_equil import SmoothVLE
+from idaes.models.properties.modular_properties.state_definitions import FpcTP
 from idaes.models.properties.modular_properties.examples.BT_ideal import (
     configuration as BTIdeal_config,
 )
@@ -221,6 +226,101 @@ def test_shared_outlet_merges_phases():
     _assert_zero_split_fractions(
         m.fs.unit, [("slurry", "p1"), ("gas", "p2"), ("gas", "Sol")]
     )
+
+
+def _default_outlet_flash(phases, ideal_separation):
+    """Flash without phase_outlet_map and one component in each phase."""
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.params = GenericParameterBlock(
+        components={f"{name}_comp": {"type": Component} for name in phases},
+        phases={
+            name: {
+                "type": phase_type,
+                "equation_of_state": Ideal,
+                "component_list": [f"{name}_comp"],
+            }
+            for name, phase_type in phases.items()
+        },
+        base_units={
+            "time": pyunits.s,
+            "length": pyunits.m,
+            "mass": pyunits.kg,
+            "amount": pyunits.mol,
+            "temperature": pyunits.K,
+        },
+        state_definition=FpcTP,
+        state_bounds={
+            "flow_mol_phase_comp": (0, 1, 100, pyunits.mol / pyunits.s),
+            "temperature": (273.15, 300, 500, pyunits.K),
+            "pressure": (5e4, 1e5, 1e6, pyunits.Pa),
+        },
+        pressure_ref=(1e5, pyunits.Pa),
+        temperature_ref=(300, pyunits.K),
+    )
+    m.fs.unit = Flash(
+        property_package=m.fs.params,
+        ideal_separation=ideal_separation,
+        energy_balance_type=EnergyBalanceType.none,
+    )
+    return m
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ideal", [True, False])
+def test_solid_without_vapor_requires_phase_outlet_map(ideal):
+    with pytest.raises(ConfigurationError, match="Set phase_outlet_map"):
+        _default_outlet_flash({"Liq": LiquidPhase, "Sol": SolidPhase}, ideal)
+
+
+@pytest.mark.unit
+@pytest.mark.iapws
+@pytest.mark.skipif(not iapws95.iapws95_available(), reason="IAPWS not available")
+@pytest.mark.parametrize("presentation", ["MIX", "L", "G"])
+def test_default_outlet_without_phase_rejected(presentation):
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.params = iapws95.Iapws95ParameterBlock(
+        phase_presentation=iapws95.PhaseType[presentation]
+    )
+    with pytest.raises(ConfigurationError, match="do not supply both default outlets"):
+        m.fs.unit = Flash(property_package=m.fs.params, ideal_separation=False)
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+@pytest.mark.parametrize(
+    "phases",
+    [
+        {"Liq": LiquidPhase, "Vap": VaporPhase, "Sol": SolidPhase},
+        {"Vap": VaporPhase, "Sol": SolidPhase},
+    ],
+    ids=["liquid_vapor_solid", "vapor_solid"],
+)
+def test_default_outlets_solid_balance(phases):
+    m = _default_outlet_flash(phases, False)
+    flash = m.fs.unit
+    feed = {name: i for i, name in enumerate(phases, start=2)}
+    for name, flow in feed.items():
+        flash.inlet.flow_mol_phase_comp[0, name, f"{name}_comp"].fix(flow)
+    flash.inlet.temperature.fix(350)
+    flash.inlet.pressure.fix(1e5)
+    flash.control_volume.properties_out[0].temperature.fix(350)
+    flash.deltaP.fix(0)
+
+    assert degrees_of_freedom(m) == 0
+    assert check_optimal_termination(solver.solve(m))
+
+    for name, flow in feed.items():
+        to_vapor = flow if name == "Vap" else 0
+        for port, expected in (
+            (flash.vap_outlet, to_vapor),
+            (flash.liq_outlet, flow - to_vapor),
+        ):
+            assert value(
+                port.flow_mol_phase_comp[0, name, f"{name}_comp"]
+            ) == pytest.approx(expected, abs=1e-6)
 
 
 @pytest.mark.unit
