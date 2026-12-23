@@ -648,6 +648,9 @@ see property package for documentation.}""",
         This uses the general routine for units with a single control volume. If that
         does not converge and ideal_separation is False, the routine is repeated with
         the Separator outlets estimated from the phases in the control volume outlet.
+        If that does not converge either, these estimates are made at any fixed outlet
+        temperature and the unit is solved directly. Each attempt begins from the
+        original state of the model, which is restored if none of them converge.
 
         Keyword Arguments:
             state_args : a dict of arguments to be passed to the property
@@ -676,8 +679,26 @@ see property package for documentation.}""",
             # Legacy solver interfaces raise ValueError if there is no solution to load
             from_json(self, sd=start, wts=_START_SPEC)
 
-        idaeslog.getInitLogger(self.name, outlvl, tag="unit").info(
+        init_log = idaeslog.getInitLogger(self.name, outlvl, tag="unit")
+        init_log.info(
             "Initialization failed, trying again with estimated outlet states."
+        )
+        try:
+            flags = self.control_volume.initialize(state_args=state_args, **kwargs)
+            for state in self.estimate_separator_outlets():
+                state.initialize(**kwargs)
+            self.control_volume.release_state(flags, outlvl)
+            super().initialize_build(state_args=state_args, **kwargs)
+            return
+        except Exception as err:
+            # Submodels may have fixed variables or deactivated constraints
+            from_json(self, sd=start, wts=_START_SPEC)
+            if not isinstance(err, (InitializationError, ValueError)):
+                raise
+
+        init_log.info(
+            "Initialization failed, trying again with any fixed outlet temperature "
+            "and without repeating control volume initialization."
         )
         try:
             # Control volumes always estimate outlet variables that are not fixed
@@ -699,7 +720,6 @@ see property package for documentation.}""",
                     f"the output logs for more information."
                 )
         except Exception:
-            # Submodels may have fixed variables or deactivated constraints
             from_json(self, sd=start, wts=_START_SPEC)
             raise
 

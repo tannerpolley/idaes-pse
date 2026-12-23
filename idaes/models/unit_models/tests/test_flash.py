@@ -931,6 +931,105 @@ def _solver_results(optimal):
 @pytest.mark.solver
 @pytest.mark.skipif(solver is None, reason="Solver not available")
 @pytest.mark.component
+@pytest.mark.parametrize(
+    "feed, benzene, heat_duty, outlet, vapor",
+    [
+        (416.0384063464876, 0.6771410369270869, -11585.210781974765, None, 0.82840),
+        (327.19608093425916, 0.05091488500973499, 26767.053869162817, None, 0.51235),
+        (386.7361306457413, 0.856785574434351, None, 375.4963492113443, 1),
+    ],
+)
+def test_initialize_repeats_control_volume(feed, benzene, heat_duty, outlet, vapor):
+    # These converge if the control volume is initialized again before the last solve
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    flash.inlet.temperature.fix(feed)
+    flash.inlet.mole_frac_comp[0, "benzene"].fix(benzene)
+    flash.inlet.mole_frac_comp[0, "toluene"].fix(1 - benzene)
+    if outlet is None:
+        flash.heat_duty.fix(heat_duty)
+    else:
+        flash.heat_duty.unfix()
+        flash.vap_outlet.temperature.fix(outlet)
+    assert degrees_of_freedom(m) == 0
+
+    flash.initialize()
+
+    assert degrees_of_freedom(m) == 0
+    assert value(flash.vap_outlet.flow_mol[0]) == pytest.approx(vapor, abs=1e-4)
+    assert value(flash.liq_outlet.flow_mol[0]) == pytest.approx(1 - vapor, abs=1e-4)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "general, direct, attempts, error",
+    [
+        ([None], None, 1, None),
+        ([InitializationError, None], None, 2, None),
+        ([ValueError, ValueError], True, 3, None),
+        ([InitializationError, InitializationError], False, 3, InitializationError),
+        ([InitializationError, InitializationError], ValueError, 3, ValueError),
+        # Unexpected errors are not hidden by trying again
+        ([InitializationError, RuntimeError], None, 2, RuntimeError),
+    ],
+)
+def test_initialize_attempts(general, direct, attempts, error):
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    flash.heat_duty.unfix()
+    flash.heat_duty[0].set_value(5)
+    flash.vap_outlet.temperature.fix(370)
+    mixed = flash.control_volume.properties_out[0].temperature
+    mixed.set_value(360)
+    flash.control_volume.release_state = MagicMock()
+    flash.estimate_separator_outlets = MagicMock(return_value=[])
+
+    # Record the start of each attempt, then change it
+    starts = []
+
+    def initialize_control_volume(**kwargs):
+        starts.append((value(flash.heat_duty[0]), value(mixed), mixed.fixed))
+        flash.heat_duty[0].fix(1000)
+
+    flash.control_volume.initialize = initialize_control_volume
+    outcomes = list(general)
+
+    def routine(self, **kwargs):
+        if len(outcomes) == len(general):
+            initialize_control_volume()
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+    direct_solver = MagicMock()
+    if direct is ValueError:
+        direct_solver.solve.side_effect = ValueError
+    else:
+        direct_solver.solve.return_value = _solver_results(direct)
+
+    with patch.object(UnitModelBlockData, "initialize_build", routine), patch(
+        "idaes.models.unit_models.flash.get_solver", return_value=direct_solver
+    ):
+        if error is None:
+            flash.initialize()
+        else:
+            with pytest.raises(error):
+                flash.initialize()
+
+    # Only the last attempt uses the fixed outlet temperature
+    assert starts == [(5, 360, False), (5, 360, False), (5, 370, True)][:attempts]
+    assert outcomes == []
+    assert direct_solver.solve.call_count == (attempts == 3)
+    assert not mixed.fixed
+    if error is not None:
+        assert value(flash.heat_duty[0]) == 5
+        assert value(mixed) == 360
+        assert not flash.heat_duty[0].fixed
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
 @pytest.mark.parametrize("submodels", ["solve", "skip", "fail"])
 @pytest.mark.parametrize("first", [False, ValueError])
 def test_initializer_retry(submodels, first):
