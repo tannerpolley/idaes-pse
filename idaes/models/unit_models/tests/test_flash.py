@@ -16,11 +16,14 @@ Authors: Jaffer Ghouse, Douglas Allan
 """
 
 from copy import deepcopy
+from unittest.mock import patch
+
 import pytest
 
 from pyomo.environ import (
     check_optimal_termination,
     ComponentMap,
+    Block,
     ConcreteModel,
     Expression,
     Param,
@@ -47,7 +50,13 @@ from idaes.core import (
     VaporPhase,
 )
 from idaes.models.unit_models import Product
-from idaes.models.unit_models.flash import EnergySplittingType, Flash, FlashScaler
+from idaes.models.unit_models.flash import (
+    _outlet_guess,
+    EnergySplittingType,
+    Flash,
+    FlashInitializer,
+    FlashScaler,
+)
 from idaes.models.properties.activity_coeff_models.BTX_activity_coeff_VLE import (
     BTXParameterBlock,
 )
@@ -72,7 +81,7 @@ from idaes.core.util.model_statistics import (
     number_total_constraints,
     number_unused_variables,
 )
-from idaes.core.util.exceptions import ConfigurationError
+from idaes.core.util.exceptions import ConfigurationError, InitializationError
 from idaes.core.util.initialization import (
     fix_state_vars,
     propagate_state,
@@ -573,6 +582,147 @@ def test_no_momentum_balance_with_connected_units(isobaric, ideal):
         for j, flow in expected.items():
             assert value(state.flow_mol_comp[j]) == pytest.approx(flow, abs=1e-6)
         assert value(state.pressure) == pytest.approx(1e5 if isobaric else 2e5)
+
+
+def _benzene_toluene_flash(cubic, ideal, momentum_balance=None):
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    if cubic:
+        m.fs.params = GenericParameterBlock(**BT_PR_config)
+    else:
+        m.fs.params = BTXParameterBlock(
+            valid_phase=("Liq", "Vap"),
+            activity_coeff_model="Ideal",
+            state_vars="FTPz",
+        )
+    momentum_balance = momentum_balance or MomentumBalanceType.pressureTotal
+    m.fs.unit = Flash(
+        property_package=m.fs.params,
+        ideal_separation=ideal,
+        momentum_balance_type=momentum_balance,
+    )
+    m.fs.unit.inlet.flow_mol.fix(1)
+    m.fs.unit.inlet.mole_frac_comp.fix(0.5)
+    m.fs.unit.inlet.temperature.fix(368)
+    m.fs.unit.inlet.pressure.fix(101325)
+    m.fs.unit.heat_duty.fix(0)
+    if momentum_balance == MomentumBalanceType.none:
+        m.fs.unit.control_volume.properties_out[0].pressure.fix(101325)
+    else:
+        m.fs.unit.deltaP.fix(0)
+    return m
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize(
+    "momentum_balance", [MomentumBalanceType.none, MomentumBalanceType.pressureTotal]
+)
+@pytest.mark.parametrize("cubic", [True, False])
+def test_initialize_non_ideal_separation(cubic, momentum_balance, legacy):
+    m = _benzene_toluene_flash(cubic, False, momentum_balance)
+    if legacy:
+        m.fs.unit.initialize()
+    else:
+        initializer = m.fs.unit.default_initializer(always_estimate_states=True)
+        initializer.initialize(m.fs.unit)
+    assert degrees_of_freedom(m) == 0
+    assert check_optimal_termination(solver.solve(m))
+
+    # Splitting a phase into its own stream should not change it
+    ideal = _benzene_toluene_flash(cubic, True, momentum_balance)
+    ideal.fs.unit.initialize()
+    assert check_optimal_termination(solver.solve(ideal))
+    for name in ("vap_outlet", "liq_outlet"):
+        expected = getattr(ideal.fs.unit, name)
+        assert 0.3 < value(expected.flow_mol[0]) < 0.7
+        for var, member in getattr(m.fs.unit, name).vars.items():
+            for k, v in member.items():
+                assert value(v) == pytest.approx(value(expected.vars[var][k]), rel=1e-5)
+
+
+@pytest.mark.unit
+def test_estimate_separator_outlets():
+    m = _benzene_toluene_flash(cubic=False, ideal=False)
+    flash = m.fs.unit
+    mixed = flash.control_volume.properties_out[0]
+    mixed.temperature.set_value(360)
+    mixed.pressure.set_value(1e5)
+    mixed.flow_mol_phase["Vap"].set_value(-1e-9)
+    mixed.flow_mol_phase["Liq"].set_value(2)
+    mixed.mole_frac_phase_comp["Liq", "benzene"].set_value(0.4)
+    mixed.mole_frac_phase_comp["Liq", "toluene"].set_value(0.6)
+    flash.split.Liq_state[0].temperature.fix(355)
+    flash.split.Vap_state[0].flow_mol.set_value(7)
+
+    # No material reaches the vapor outlet, so it should be left alone
+    assert flash.estimate_separator_outlets() == [flash.split.Liq_state]
+    assert value(flash.split.Vap_state[0].flow_mol) == 7
+    liquid = flash.split.Liq_state[0]
+    assert value(liquid.flow_mol) == 2
+    assert value(liquid.mole_frac_comp["benzene"]) == 0.4
+    assert value(liquid.mole_frac_comp["toluene"]) == 0.6
+    assert value(liquid.temperature) == 355
+    assert value(liquid.pressure) == 1e5
+
+    ideal = _benzene_toluene_flash(cubic=False, ideal=True)
+    assert ideal.fs.unit.estimate_separator_outlets() == []
+
+
+@pytest.mark.unit
+def test_outlet_guess():
+    mixed = Block(concrete=True)
+    mixed.mole_frac_phase_comp = Var(
+        [("Liq", "a"), ("Liq", "b"), ("Sol", "b")],
+        initialize={("Liq", "a"): 0.25, ("Liq", "b"): 0.75, ("Sol", "b"): 1},
+    )
+    shared = ["Liq", "Sol"]
+
+    # Cannot average without phase flows, or if there is no flow
+    assert _outlet_guess(mixed, "mole_frac_comp", "a", shared) is None
+    mixed.flow_mol_phase = Var(["Liq", "Sol", "Vap"], initialize=0)
+    assert _outlet_guess(mixed, "mole_frac_comp", "a", shared) is None
+
+    mixed.flow_mol_phase["Liq"].set_value(3)
+    mixed.flow_mol_phase["Sol"].set_value(1)
+    mixed.flow_mol_phase["Vap"].set_value(5)
+    assert _outlet_guess(mixed, "flow_mol", None, shared) == 4
+    assert _outlet_guess(mixed, "mole_frac_comp", "a", shared) == 0.1875
+    assert _outlet_guess(mixed, "mole_frac_comp", "b", shared) == 0.8125
+    assert _outlet_guess(mixed, "flow_mol_phase", "Liq", shared) == 3
+    assert _outlet_guess(mixed, "flow_mol_phase", "Vap", shared) == 1e-8
+    assert _outlet_guess(mixed, "mole_frac_phase_comp", ("Liq", "a"), ["Sol"]) == 0.25
+
+    # Missing properties should not be constructed
+    assert _outlet_guess(mixed, "enth_mol", None, ["Liq"]) is None
+
+
+@pytest.mark.unit
+def test_initializer_without_submodel_initializer():
+    flash = _benzene_toluene_flash(cubic=False, ideal=False).fs.unit
+    flash.control_volume.properties_out[0].flow_mol_phase["Liq"].set_value(2)
+    with patch.object(FlashInitializer, "get_submodel_initializer", return_value=None):
+        FlashInitializer().initialize_control_volume(flash.control_volume)
+    assert value(flash.split.Liq_state[0].flow_mol) == 2
+
+
+@pytest.mark.unit
+def test_initialize_failure():
+    flash = _benzene_toluene_flash(cubic=False, ideal=True).fs.unit
+    with patch.object(
+        type(flash.control_volume), "initialize", return_value={}
+    ), patch.object(type(flash.control_volume), "release_state") as release, patch(
+        "idaes.models.unit_models.flash.get_solver"
+    ), patch(
+        "idaes.models.unit_models.flash.check_optimal_termination", return_value=False
+    ), patch(
+        "idaes.models.unit_models.flash.idaeslog.condition", return_value="failed"
+    ):
+        with pytest.raises(InitializationError, match="failed to initialize"):
+            flash.initialize()
+    release.assert_called_once()
 
 
 @pytest.mark.unit

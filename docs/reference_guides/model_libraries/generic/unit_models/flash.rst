@@ -118,10 +118,16 @@ heat_duty      Reference to control_volume.heat
 deltaP         Reference to control_volume.deltaP
 ============== ==================================================
 
-Flash Class
------------
+Initialization
+--------------
 
 .. module:: idaes.models.unit_models.flash
+
+.. autoclass:: FlashInitializer
+   :members: initialization_routine
+
+Flash Class
+-----------
 
 .. autoclass:: Flash
     :members:

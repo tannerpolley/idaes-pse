@@ -20,7 +20,13 @@ import logging
 from pandas import DataFrame
 
 # Import Pyomo libraries
-from pyomo.environ import ComponentMap, Constraint, Reference
+from pyomo.environ import (
+    check_optimal_termination,
+    ComponentMap,
+    Constraint,
+    Reference,
+    value,
+)
 from pyomo.common.config import ConfigBlock, ConfigValue, In, Bool
 from pyomo.core.expr.visitor import identify_variables
 from pyomo.network import Port
@@ -35,7 +41,9 @@ from idaes.core import (
     UnitModelBlockData,
     useDefault,
 )
+from idaes.core.initialization import SingleControlVolumeUnitInitializer
 from idaes.core.scaling import CustomScalerBase
+from idaes.core.solvers import get_solver
 from idaes.models.unit_models.separator import (
     Separator,
     SplittingType,
@@ -43,14 +51,46 @@ from idaes.models.unit_models.separator import (
 )
 
 from idaes.core.util.config import is_physical_parameter_block
-from idaes.core.util.exceptions import ConfigurationError
+from idaes.core.util.exceptions import ConfigurationError, InitializationError
 from idaes.core.util.units_of_measurement import report_quantity
+import idaes.logger as idaeslog
 
 __author__ = "Andrew Lee, Jaffer Ghouse, Douglas Allan"
 
 
 # Set up logger
 logger = logging.getLogger("idaes.unit_model")
+
+
+class FlashInitializer(SingleControlVolumeUnitInitializer):
+    """
+    Initializer for Flash units.
+
+    This follows the general routine for units with a single control volume. If
+    ideal_separation is False, the outlet states of the Separator are also
+    initialized from the phases in the control volume outlet before the full
+    model is solved. This needs a reasonable control volume outlet state. If the
+    property package gives state variables default values, set
+    always_estimate_states = True to estimate that state from the inlet instead.
+    """
+
+    def initialize_control_volume(self, control_volume, copy_inlet_state=False):
+        """
+        Initialize the control volume, followed by any Separator outlet states.
+
+        Args:
+            control_volume: control volume to be initialized
+            copy_inlet_state: bool (default=False). Whether to copy inlet state to
+                outlet state or not.
+
+        Returns:
+            None
+        """
+        super().initialize_control_volume(control_volume, copy_inlet_state)
+        for state in control_volume.parent_block().estimate_separator_outlets():
+            initializer = self.get_submodel_initializer(state)
+            if initializer is not None:
+                initializer.initialize(state, output_level=self.get_output_level())
 
 
 class FlashScaler(CustomScalerBase):
@@ -96,12 +136,55 @@ class FlashScaler(CustomScalerBase):
                 self.set_component_scaling_factor(condata, 1, overwrite=overwrite)
 
 
+def _outlet_guess(mixed, name, index, phases):
+    """
+    Estimate a state variable for the given phases of a mixed state.
+
+    Uses components that already exist, as accessing a missing property would add
+    it to the model. Returns None if there is not enough information.
+    """
+
+    def val(source, idx):
+        component = mixed.component(source)
+        if component is None:
+            return None
+        return value(component[idx], exception=False) if idx in component else 0
+
+    if name in ("temperature", "pressure"):
+        return value(getattr(mixed, name))
+    if "_phase" in name:
+        phase = index[0] if isinstance(index, tuple) else index
+        if "flow" in name and phase not in phases:
+            # Same tolerance as Separator uses for zero flows in ideal separation
+            return 1e-8
+        return val(name, index)
+
+    # Insert phase index, e.g. flow_mol_comp -> flow_mol_phase_comp
+    base = name.removesuffix("_comp")
+    source = base + "_phase" + name[len(base) :]
+    values = [val(source, p if index is None else (p, index)) for p in phases]
+    if None in values:
+        return None
+    if "flow" in name:
+        # Phase flows may be slightly negative when a phase is absent
+        return max(sum(values), 0)
+    if len(phases) == 1:
+        return values[0]
+    # Average intensive variables over the phases sharing this outlet
+    flow = "flow_mass_phase" if "mass" in name else "flow_mol_phase"
+    weights = [val(flow, p) for p in phases]
+    if None in weights or sum(weights) <= 0:
+        return None
+    return sum(w * v for w, v in zip(weights, values)) / sum(weights)
+
+
 @declare_process_block_class("Flash")
 class FlashData(UnitModelBlockData):
     """
     Standard Flash Unit Model Class
     """
 
+    default_initializer = FlashInitializer
     default_scaler = FlashScaler
 
     CONFIG = ConfigBlock()
@@ -456,6 +539,92 @@ see property package for documentation.}""",
             and self.config.momentum_balance_type != MomentumBalanceType.none
         ):
             self.deltaP = Reference(self.control_volume.deltaP[:])
+
+    def estimate_separator_outlets(self):
+        """
+        Estimate the state of each Separator outlet from the phases routed to it.
+
+        The control volume outlet should be initialized first. Fixed variables are
+        not changed. An outlet is skipped if the property package does not have
+        phase-indexed forms of its state variables, or if no material reaches it, as
+        its composition is then undefined.
+
+        Returns:
+            list of outlet StateBlocks with estimated states, which is empty when
+            using ideal separation.
+        """
+        if self.config.ideal_separation:
+            return []
+
+        mixed = self.control_volume.properties_out
+        split_map = self.split.config.ideal_split_map
+        estimated = []
+        for o in self.split.config.outlet_list:
+            state = getattr(self.split, o + "_state")
+            phases = [p for p in mixed.phase_list if split_map[p] == o]
+            guesses = ComponentMap()
+            empty = False
+            for t in state:
+                flows = []
+                for var in state[t].define_state_vars().values():
+                    for k, v in var.items():
+                        guess = _outlet_guess(mixed[t], var.local_name, k, phases)
+                        if not v.fixed:
+                            guesses[v] = guess
+                        if "flow" in var.local_name:
+                            flows.append(guess)
+                empty = empty or not any(flows)
+            if not empty and None not in guesses.values():
+                for v, guess in guesses.items():
+                    v.set_value(guess)
+                estimated.append(state)
+        return estimated
+
+    def initialize_build(
+        self, state_args=None, outlvl=idaeslog.NOTSET, solver=None, optarg=None
+    ):
+        """
+        Initialization routine for Flash units.
+
+        Keyword Arguments:
+            state_args : a dict of arguments to be passed to the property
+                         package(s) to provide an initial state for
+                         initialization (see documentation of the specific
+                         property package) (default = None).
+            outlvl : sets output level of initialization routine
+            solver : str indicating which solver to use during
+                     initialization (default = None, use default IDAES solver)
+            optarg : solver options dictionary object (default=None, use
+                     default solver options)
+
+        Returns:
+            None
+        """
+        init_log = idaeslog.getInitLogger(self.name, outlvl, tag="unit")
+        solve_log = idaeslog.getSolveLogger(self.name, outlvl, tag="unit")
+        opt = get_solver(solver, optarg)
+
+        flags = self.control_volume.initialize(
+            outlvl=outlvl, optarg=optarg, solver=solver, state_args=state_args
+        )
+        init_log.info_high("Initialization Step 1 Complete.")
+
+        for state in self.estimate_separator_outlets():
+            state.initialize(outlvl=outlvl, optarg=optarg, solver=solver)
+        init_log.info_high("Initialization Step 2 Complete.")
+
+        with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
+            results = opt.solve(self, tee=slc.tee)
+        init_log.info_high(f"Initialization Step 3 {idaeslog.condition(results)}.")
+
+        self.control_volume.release_state(flags, outlvl)
+
+        if not check_optimal_termination(results):
+            raise InitializationError(
+                f"{self.name} failed to initialize successfully. Please check "
+                f"the output logs for more information."
+            )
+        init_log.info(f"Initialization Complete: {idaeslog.condition(results)}")
 
     def _get_performance_contents(self, time_point=0):
         var_dict = {}
