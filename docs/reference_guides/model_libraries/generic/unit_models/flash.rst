@@ -87,6 +87,8 @@ phase_outlet_map    None
 energy_split_basis  EnergySplittingType.equal_temperature
 =================== =====================================
 
+When `ideal_separation` is False, the Separator equates each outlet pressure to the flash pressure, including when `momentum_balance_type` is `MomentumBalanceType.none`. These equalities are omitted only when `momentum_balance_type` is `MomentumBalanceType.none` and pressure has no variables in the property package, such as when it is a fixed parameter.
+
 Additional Constraints
 ----------------------
 

@@ -22,20 +22,28 @@ from pyomo.environ import (
     check_optimal_termination,
     ComponentMap,
     ConcreteModel,
+    Expression,
+    Param,
     TransformationFactory,
     value,
     units as pyunits,
+    Var,
 )
+from pyomo.common.config import ConfigValue
 from pyomo.network import Arc
 
 from idaes.core import (
     Component,
+    declare_process_block_class,
     FlowsheetBlock,
     LiquidPhase,
     MaterialBalanceType,
     EnergyBalanceType,
     MomentumBalanceType,
+    PhysicalParameterBlock,
     SolidPhase,
+    StateBlock,
+    StateBlockData,
     VaporPhase,
 )
 from idaes.models.unit_models import Product
@@ -65,6 +73,11 @@ from idaes.core.util.model_statistics import (
     number_unused_variables,
 )
 from idaes.core.util.exceptions import ConfigurationError
+from idaes.core.util.initialization import (
+    fix_state_vars,
+    propagate_state,
+    revert_state_vars,
+)
 from idaes.core.util.testing import PhysicalParameterTestBlock, initialization_tester
 from idaes.core.solvers import get_solver
 import idaes.core.util.scaling as iscale
@@ -433,6 +446,133 @@ def test_two_liquid_outlet_map_balance_with_connected_units():
         inlet = getattr(m.fs, f"{name}_product").inlet
         for j, flow in expected.items():
             assert value(inlet.flow_mol_comp[0, j]) == pytest.approx(flow, abs=1e-6)
+
+
+@declare_process_block_class("SaltParameterBlock")
+class SaltParameterData(PhysicalParameterBlock):
+    """Isothermal brine and salt with 25% of the salt in the solid phase."""
+
+    CONFIG = PhysicalParameterBlock.CONFIG()
+    CONFIG.declare("isobaric", ConfigValue(domain=bool))
+
+    def build(self):
+        super().build()
+        self._state_block_class = SaltStateBlock
+        self.Liq = LiquidPhase()
+        self.Sol = SolidPhase()
+        self.water = Component()
+        self.salt = Component()
+
+    @classmethod
+    def define_metadata(cls, obj):
+        obj.add_default_units(
+            {
+                "time": pyunits.s,
+                "length": pyunits.m,
+                "mass": pyunits.kg,
+                "amount": pyunits.mol,
+                "temperature": pyunits.K,
+            }
+        )
+
+
+class _SaltStateBlock(StateBlock):
+    def initialize(self, state_vars_fixed=False, hold_state=False, **kwargs):
+        if not state_vars_fixed:
+            flags = fix_state_vars(self)
+            if hold_state:
+                return flags
+            self.release_state(flags)
+
+    def release_state(self, flags, **kwargs):
+        revert_state_vars(self, flags)
+
+
+@declare_process_block_class("SaltStateBlock", block_class=_SaltStateBlock)
+class SaltStateData(StateBlockData):
+    def build(self):
+        super().build()
+        self.flow_mol_comp = Var(
+            self.params.component_list, initialize=1, units=pyunits.mol / pyunits.s
+        )
+        if self.params.config.isobaric:
+            # As an Expression of a Param, pressure still has no variables.
+            self.pressure_param = Param(initialize=1e5, units=pyunits.Pa)
+            self.pressure = Expression(expr=self.pressure_param)
+        else:
+            self.pressure = Var(initialize=1e5, units=pyunits.Pa)
+
+        solid_fraction = {"water": 0, "salt": 0.25}
+
+        @self.Expression(self.params.phase_list, self.params.component_list)
+        def flow_mol_phase_comp(b, p, j):
+            fraction = solid_fraction[j] if p == "Sol" else 1 - solid_fraction[j]
+            return fraction * b.flow_mol_comp[j]
+
+    def get_material_flow_terms(self, p, j):
+        return self.flow_mol_phase_comp[p, j]
+
+    def default_material_balance_type(self):
+        return MaterialBalanceType.componentTotal
+
+    def define_state_vars(self):
+        state_vars = {"flow_mol_comp": self.flow_mol_comp}
+        if not self.params.config.isobaric:
+            state_vars["pressure"] = self.pressure
+        return state_vars
+
+
+@pytest.mark.solver
+@pytest.mark.skipif(solver is None, reason="Solver not available")
+@pytest.mark.component
+@pytest.mark.parametrize("ideal", [True, False])
+@pytest.mark.parametrize("isobaric", [True, False])
+def test_no_momentum_balance_with_connected_units(isobaric, ideal):
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.params = SaltParameterBlock(isobaric=isobaric)
+    outlets = {"Liq": "brine", "Sol": "crystals"}
+    m.fs.unit = Flash(
+        property_package=m.fs.params,
+        phase_outlet_map=outlets,
+        ideal_separation=ideal,
+        energy_balance_type=EnergyBalanceType.none,
+        energy_split_basis=EnergySplittingType.none,
+        momentum_balance_type=MomentumBalanceType.none,
+    )
+    flash = m.fs.unit
+    for name in outlets.values():
+        product = Product(property_package=m.fs.params)
+        m.fs.add_component(f"{name}_product", product)
+        arc = Arc(source=getattr(flash, name), destination=product.inlet)
+        m.fs.add_component(f"{name}_arc", arc)
+    TransformationFactory("network.expand_arcs").apply_to(m)
+
+    # Only outlet pressure variables need equalities to close the model.
+    equalities = getattr(flash.split, "pressure_equality_eqn", {})
+    assert len(equalities) == (0 if ideal or isobaric else 2)
+
+    flash.inlet.flow_mol_comp[0, "water"].fix(10)
+    flash.inlet.flow_mol_comp[0, "salt"].fix(4)
+    if not isobaric:
+        flash.inlet.pressure.fix(1e5)
+        flash.control_volume.properties_out[0].pressure.fix(2e5)
+    assert degrees_of_freedom(m) == 0
+
+    flash.initialize()
+    for name in outlets.values():
+        propagate_state(getattr(m.fs, f"{name}_arc"))
+        getattr(m.fs, f"{name}_product").initialize()
+    assert check_optimal_termination(solver.solve(m))
+
+    for name, expected in (
+        ("brine", {"water": 10, "salt": 3}),
+        ("crystals", {"water": 0, "salt": 1}),
+    ):
+        state = getattr(m.fs, f"{name}_product").properties[0]
+        for j, flow in expected.items():
+            assert value(state.flow_mol_comp[j]) == pytest.approx(flow, abs=1e-6)
+        assert value(state.pressure) == pytest.approx(1e5 if isobaric else 2e5)
 
 
 @pytest.mark.unit

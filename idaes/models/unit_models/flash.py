@@ -22,6 +22,7 @@ from pandas import DataFrame
 # Import Pyomo libraries
 from pyomo.environ import ComponentMap, Constraint, Reference
 from pyomo.common.config import ConfigBlock, ConfigValue, In, Bool
+from pyomo.core.expr.visitor import identify_variables
 from pyomo.network import Port
 
 # Import IDAES cores
@@ -170,7 +171,9 @@ balance type
             doc="""Indicates what type of momentum balance should be constructed,
 **default** - MomentumBalanceType.pressureTotal.
 **Valid values:** {
-**MomentumBalanceType.none** - exclude momentum balances,
+**MomentumBalanceType.none** - exclude momentum balances. Non-ideal separation
+still equates outlet pressures unless pressure has no variables in the property
+package,
 **MomentumBalanceType.pressureTotal** - single pressure balance for material,
 **MomentumBalanceType.pressurePhase** - pressure balances for each phase,
 **MomentumBalanceType.momentumTotal** - single momentum balance for material,
@@ -388,6 +391,19 @@ see property package for documentation.}""",
                     )
             outlet_list = list(dict.fromkeys(split_map.values()))
 
+        split_momentum_balance = MomentumBalanceType.pressureTotal
+        if (
+            self.config.momentum_balance_type == MomentumBalanceType.none
+            and not self.config.ideal_separation
+        ):
+            # Pressure equalities close the outlet states when pressure is variable,
+            # but over-specify the model when the property package sets pressure.
+            pressure = self.control_volume.properties_out[
+                self.flowsheet().time.first()
+            ].pressure
+            if not list(identify_variables(pressure)):
+                split_momentum_balance = MomentumBalanceType.none
+
         self.split = Separator(
             property_package=self.config.property_package,
             property_package_args=self.config.property_package_args,
@@ -398,6 +414,7 @@ see property package for documentation.}""",
             mixed_state_block=self.control_volume.properties_out,
             has_phase_equilibrium=not self.config.ideal_separation,
             energy_split_basis=self.config.energy_split_basis,
+            momentum_balance_type=split_momentum_balance,
         )
         if not self.config.ideal_separation:
             if self.config.phase_outlet_map is None:
