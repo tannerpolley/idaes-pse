@@ -776,6 +776,19 @@ def test_initializer_retries_after_solver_error(skip_submodels):
 
 
 @pytest.mark.unit
+def test_initializer_does_not_retry_ideal_separation():
+    flash = _benzene_toluene_flash(cubic=False, ideal=True).fs.unit
+    with patch.object(
+        SingleControlVolumeUnitInitializer,
+        "initialize_main_model",
+        side_effect=InitializationError,
+    ) as routine:
+        with pytest.raises(InitializationError):
+            FlashInitializer().initialize_main_model(flash)
+    routine.assert_called_once()
+
+
+@pytest.mark.unit
 def test_legacy_scaling():
     m = ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
