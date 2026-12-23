@@ -23,6 +23,8 @@ import pytest
 import re
 from copy import deepcopy
 
+from scipy.sparse import csc_matrix
+
 from pyomo.environ import (
     Block,
     ConcreteModel,
@@ -2640,6 +2642,35 @@ class TestJacobianMethods:
             "Nonsquare Jacobian. Using pseudoinverse to calculate Frobenius norm."
         ) in caplog.text
         assert n == pytest.approx(2.23741e5, rel=1e-3)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("scaled", [True, False])
+    def test_condition_number_single_equation(self, scaled):
+        m = ConcreteModel()
+        m.x = Var(initialize=1)
+        m.c = Constraint(expr=2 * m.x == 4)
+        m.scaling_factor = Suffix(direction=Suffix.EXPORT)
+        m.scaling_factor[m.x] = 1e-3
+        m.scaling_factor[m.c] = 10
+
+        assert jacobian_cond(m, scaled=scaled) == pytest.approx(1, rel=1e-12)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("entry", [2, -2, 1e-12, -1e-150])
+    def test_condition_number_1x1(self, entry):
+        jac = csc_matrix([[entry]])
+        assert jacobian_cond(jac=jac) == pytest.approx(1, rel=1e-12)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("size", [1, 2])
+    def test_condition_number_singular(self, size):
+        with pytest.raises(RuntimeError, match="singular"):
+            jacobian_cond(jac=csc_matrix((size, size)))
+
+    @pytest.mark.unit
+    def test_condition_number_2x2(self):
+        jac = csc_matrix([[1, 2], [3, 4]])
+        assert jacobian_cond(jac=jac) == pytest.approx(15, rel=1e-12)
 
     @pytest.mark.unit
     def test_condition_number_none(self, model):

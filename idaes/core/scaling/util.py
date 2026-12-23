@@ -25,8 +25,8 @@ import json
 import numpy as np
 
 from scipy.linalg import norm, pinv
-from scipy.sparse import diags
-from scipy.sparse.linalg import inv as spinv, norm as spnorm
+from scipy.sparse import csc_matrix, diags
+from scipy.sparse.linalg import inv as spinv, norm as spnorm, splu
 
 from pyomo.environ import (
     Block,
@@ -949,7 +949,12 @@ def jacobian_cond(m=None, scaled=True, jac=None):
         jac_inv = pinv(jac.toarray())
         return spnorm(jac, ord="fro") * norm(jac_inv, ord="fro")
     else:
-        jac_inv = spinv(jac)
+        if jac.shape == (1, 1):
+            # SciPy's sparse inverse of a 1x1 matrix is a dense 1D array, and
+            # a singular matrix gives a warning rather than an exception
+            jac_inv = csc_matrix(splu(jac).solve(np.ones((1, 1))))
+        else:
+            jac_inv = spinv(jac)
         return spnorm(jac, ord="fro") * spnorm(jac_inv, ord="fro")
 
 

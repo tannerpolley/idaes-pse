@@ -19,6 +19,8 @@ from io import StringIO
 import pytest
 import re
 
+from scipy.sparse import csc_matrix
+
 import pyomo.environ as pyo
 import pyomo.dae as dae
 from pyomo.common.collections import ComponentSet
@@ -903,6 +905,36 @@ class TestScaleConstraintsPynumero:
         assert n == pytest.approx(500, abs=200)
         n = sc.jacobian_cond(m, scaled=False)
         assert n == pytest.approx(7.5e7, abs=5e6)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("scaled", [True, False])
+    def test_condition_number_single_equation(self, scaled):
+        m = pyo.ConcreteModel()
+        m.x = pyo.Var(initialize=1)
+        m.c = pyo.Constraint(expr=2 * m.x == 4)
+        m.scaling_factor = pyo.Suffix(direction=pyo.Suffix.EXPORT)
+        m.scaling_factor[m.x] = 1e-3
+        m.scaling_factor[m.c] = 10
+
+        assert sc.jacobian_cond(m, scaled=scaled) == pytest.approx(1, rel=1e-12)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("order", [None, 1, math.inf])
+    @pytest.mark.parametrize("entry", [2, -2, 1e-12, -1e-150])
+    def test_condition_number_1x1(self, entry, order):
+        jac = csc_matrix([[entry]])
+        assert sc.jacobian_cond(jac=jac, order=order) == pytest.approx(1, rel=1e-12)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("size", [1, 2])
+    def test_condition_number_singular(self, size):
+        with pytest.raises(RuntimeError, match="singular"):
+            sc.jacobian_cond(jac=csc_matrix((size, size)))
+
+    @pytest.mark.unit
+    def test_condition_number_2x2(self):
+        jac = csc_matrix([[1, 2], [3, 4]])
+        assert sc.jacobian_cond(jac=jac) == pytest.approx(15, rel=1e-12)
 
     @pytest.mark.unit
     def test_scale_with_ignore_var_scale_constraint_scale(self):

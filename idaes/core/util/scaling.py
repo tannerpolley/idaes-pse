@@ -30,6 +30,8 @@ __author__ = "John Eslick, Tim Bartholomew, Robert Parker, Andrew Lee"
 import math
 import sys
 
+import numpy as np
+from scipy.sparse import csc_matrix
 import scipy.sparse.linalg as spla
 import scipy.linalg as la
 
@@ -877,7 +879,12 @@ def jacobian_cond(m=None, scaled=True, order=None, pinv=False, jac=None):
         _log.warning("Nonsquare Jacobian using pseudo inverse")
         pinv = True
     if not pinv:
-        jac_inv = spla.inv(jac)
+        if jac.shape == (1, 1):
+            # SciPy's sparse inverse of a 1x1 matrix is a dense 1D array, and
+            # a singular matrix gives a warning rather than an exception
+            jac_inv = csc_matrix(spla.splu(jac).solve(np.ones((1, 1))))
+        else:
+            jac_inv = spla.inv(jac)
         return spla.norm(jac, order) * spla.norm(jac_inv, order)
     else:
         jac_inv = la.pinv(jac.toarray())
