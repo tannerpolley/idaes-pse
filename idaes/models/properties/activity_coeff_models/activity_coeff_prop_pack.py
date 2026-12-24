@@ -62,6 +62,8 @@ from pyomo.environ import (
     units as pyunits,
 )
 from pyomo.common.config import ConfigDict, ConfigValue, In
+from pyomo.util.calc_var_value import calculate_variable_from_constraint
+from pyomo.util.subsystems import TemporarySubsystemManager
 
 # Import IDAES cores
 from idaes.core import (
@@ -396,6 +398,8 @@ class ActivityCoeffInitializer(InitializerBase):
         # Initialization sequence: Deactivating certain constraints
         # for 1st solve
         for k in model.values():
+            k._fix_activity_coeff()
+            k._set_phase_start_values(vap_frac=0.5)
             for c in k.component_objects(Constraint):
                 if c.local_name in [
                     "eq_total",
@@ -426,8 +430,9 @@ class ActivityCoeffInitializer(InitializerBase):
             or (k.config.parameters.config.valid_phase == ("Vap", "Liq"))
         ):
 
-            with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
-                res = solve_indexed_blocks(solver, [model], tee=slc.tee)
+            with model._fixed_phase_flows():
+                with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
+                    res = solve_indexed_blocks(solver, [model], tee=slc.tee)
         else:
             res = "skipped"
         init_log.info(f"Initialization Step 1 {idaeslog.condition(res)}.")
@@ -441,9 +446,7 @@ class ActivityCoeffInitializer(InitializerBase):
                     "eq_phase_equilibrium",
                 ]:
                     c.activate()
-            if k.config.parameters.config.activity_coeff_model != "Ideal":
-                # assume ideal and solve
-                k.activity_coeff_comp.fix(1)
+            k._set_phase_start_values()
 
         # Second solve for the active constraints
         with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
@@ -477,6 +480,7 @@ class ActivityCoeffInitializer(InitializerBase):
             for c in k.component_objects(Constraint):
                 if c.local_name in ["eq_enth_mol_phase", "eq_entr_mol_phase"]:
                     c.activate()
+            k._set_phase_property_start_values()
 
         with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
             with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
@@ -511,6 +515,19 @@ class _ActivityCoeffStateBlock(StateBlock):
                 k.params.config.state_vars == "FTPz"
             ):
                 k.eq_mol_frac_out.deactivate()
+
+    def _fixed_phase_flows(self):
+        """
+        Context manager to keep the phase flows fixed during the first solve of the
+        initialization, where they only occur in the equilibrium temperature constraint.
+        """
+        to_fix = []
+        for k in self.values():
+            if k.params.config.state_vars == "FTPz":
+                to_fix.extend(k.flow_mol_phase.values())
+            else:
+                to_fix.extend(k.flow_mol_phase_comp.values())
+        return TemporarySubsystemManager(to_fix=to_fix)
 
     def initialize(
         blk,
@@ -595,6 +612,8 @@ class _ActivityCoeffStateBlock(StateBlock):
         # Initialization sequence: Deactivating certain constraints
         # for 1st solve
         for k in blk.values():
+            k._fix_activity_coeff()
+            k._set_phase_start_values(vap_frac=0.5)
             for c in k.component_objects(Constraint):
                 if c.local_name in [
                     "eq_total",
@@ -621,8 +640,9 @@ class _ActivityCoeffStateBlock(StateBlock):
             or (k.config.parameters.config.valid_phase == ("Vap", "Liq"))
         ):
 
-            with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
-                res = solve_indexed_blocks(opt, [blk], tee=slc.tee)
+            with blk._fixed_phase_flows():
+                with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
+                    res = solve_indexed_blocks(opt, [blk], tee=slc.tee)
 
         else:
             res = "skipped"
@@ -637,9 +657,7 @@ class _ActivityCoeffStateBlock(StateBlock):
                     "eq_phase_equilibrium",
                 ]:
                     c.activate()
-            if k.config.parameters.config.activity_coeff_model != "Ideal":
-                # assume ideal and solve
-                k.activity_coeff_comp.fix(1)
+            k._set_phase_start_values()
 
         # Second solve for the active constraints
         with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
@@ -670,6 +688,7 @@ class _ActivityCoeffStateBlock(StateBlock):
             for c in k.component_objects(Constraint):
                 if c.local_name in ["eq_enth_mol_phase", "eq_entr_mol_phase"]:
                     c.activate()
+            k._set_phase_property_start_values()
 
         with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
             res = solve_indexed_blocks(opt, [blk], tee=slc.tee)
@@ -759,6 +778,84 @@ class ActivityCoeffStateBlockData(StateBlockData):
             and self.config.parameters.config.valid_phase == "Vap"
         ):
             self._make_vap_phase_eq()
+
+    def _fix_activity_coeff(self):
+        """
+        Fix activity coefficients until step 4 of the initialization, at their values at
+        the bubble point. The dew point depends on them. With ideal activity coefficients,
+        the wrong phase may be selected near an azeotrope.
+        """
+        if self.params.config.activity_coeff_model == "Ideal":
+            return
+        for j in self.params.component_list:
+            self.activity_coeff_comp[j].fix(value(self.activity_coeff_comp_bubble[j]))
+
+    def _set_phase_start_values(self, vap_frac=None):
+        """
+        Set phase flows and mole fractions from the bubble and dew points.
+
+        The flash equations do not determine the phase flows if both phases have the
+        same composition, which is the case for the default values, and for any pure
+        stream. Ipopt then takes very large steps, or returns an arbitrary phase for a
+        pure stream.
+
+        Args:
+            vap_frac: vapor fraction, estimated from the temperature if None
+        """
+        if not self.is_property_constructed("_temperature_equilibrium"):
+            return
+
+        if vap_frac is None:
+            T = value(self.temperature)
+            T_bubble = value(self.temperature_bubble)
+            T_dew = value(self.temperature_dew)
+            if T <= T_bubble:
+                vap_frac = 0
+            elif T >= T_dew:
+                vap_frac = 1
+            else:
+                vap_frac = (T - T_bubble) / (T_dew - T_bubble)
+
+        def set_free(var, val):
+            if not var.fixed:
+                var.set_value(val)
+
+        K = {
+            j: value(self.pressure_sat_comp[j] / self.pressure)
+            for j in self.params.component_list
+        }
+        if self.params.config.activity_coeff_model != "Ideal":
+            for j in K:
+                K[j] *= value(self.activity_coeff_comp[j])
+        x = {j: value(self.mole_frac_comp[j]) / (1 + vap_frac * (K[j] - 1)) for j in K}
+        y = {j: K[j] * x[j] for j in K}
+        for p, phase_frac, mole_frac in (
+            ("Liq", 1 - vap_frac, x),
+            ("Vap", vap_frac, y),
+        ):
+            total = sum(mole_frac.values())
+            for j in K:
+                set_free(self.mole_frac_phase_comp[p, j], mole_frac[j] / total)
+            if self.params.config.state_vars == "FTPz":
+                set_free(self.flow_mol_phase[p], phase_frac * value(self.flow_mol))
+            else:
+                flow = phase_frac * sum(value(self.flow_mol_comp[j]) for j in K)
+                for j in K:
+                    set_free(
+                        self.flow_mol_phase_comp[p, j], flow * mole_frac[j] / total
+                    )
+
+    def _set_phase_property_start_values(self):
+        """
+        Calculate phase enthalpies and entropies from their constraints. They have no
+        start values, and Ipopt would otherwise move away from the solution.
+        """
+        for name in ("enth_mol_phase", "entr_mol_phase"):
+            if self.is_property_constructed(name):
+                constraint = getattr(self, "eq_" + name)
+                for p, v in getattr(self, name).items():
+                    if not v.fixed:
+                        calculate_variable_from_constraint(v, constraint[p])
 
     def _make_state_vars(self):
         """List the necessary state variable objects."""
@@ -936,11 +1033,16 @@ class ActivityCoeffStateBlockData(StateBlockData):
     def _make_flash_eq(self):
 
         if self.params.config.state_vars == "FTPz":
-            # Total mole balance
+            # Total mole balance. With eq_sum_mol_frac, both phases have mole fractions
+            # which sum to 1, and the sum of the component balances is then the total
+            # balance. Unlike the total balance, this also holds for an empty stream.
             def rule_total_mass_balance(self):
                 return (
-                    self.flow_mol_phase["Liq"] + self.flow_mol_phase["Vap"]
-                    == self.flow_mol
+                    sum(
+                        self.mole_frac_phase_comp["Liq", i]
+                        for i in self.params.component_list
+                    )
+                    == 1
                 )
 
             self.eq_total = Constraint(rule=rule_total_mass_balance)
@@ -991,7 +1093,18 @@ class ActivityCoeffStateBlockData(StateBlockData):
                 self.params.component_list, rule=rule_comp_mass_balance
             )
 
+            # Phase mole fractions. For the last component this is the sum of the mole
+            # fractions, which also holds for an empty phase. Its own identity follows
+            # from this and the identities of the other components.
             def rule_mole_frac(self, p, i):
+                if i == self.params.component_list.last():
+                    return (
+                        sum(
+                            self.mole_frac_phase_comp[p, j]
+                            for j in self.params.component_list
+                        )
+                        == 1
+                    )
                 return (
                     self.mole_frac_phase_comp[p, i]
                     * sum(
@@ -1049,14 +1162,55 @@ class ActivityCoeffStateBlockData(StateBlockData):
         self._t1_constraint = Constraint(rule=rule_t1)
 
         # Equation #14 in reference cited above
-        # Approximation for min(_t1, temperature_dew)
+        # Approximation for min(_t1, temperature_dew), with two additions:
+        # 1. The terms with dT keep this temperature from falling below the bubble point
+        #    if the bubble and dew points are close together.
+        # 2. shift is zero unless a phase flow is negative. It moves this temperature away
+        #    from the solutions of the other equations which have a negative phase flow.
+        #    0.1*temperature_bubble approximates R*T**2/dh_vap (Trouton's rule). The slope
+        #    at zero flow is only 1 K, as Ipopt needs more iterations to cross a phase
+        #    boundary with a larger change in slope.
+        # The tiny values make abs and max differentiable, and define the ratio of flows
+        # for an empty stream.
         # TODO : Add option for supercritical extension
         def rule_teq(b):
+            tiny = 1e-5 * b.eps_2
+            dT = b._t1 + b.temperature_dew - 2 * b.temperature_bubble
+
+            comps = b.params.component_list
+            if b.params.config.state_vars == "FTPz":
+                flow = b.flow_mol
+                flow_phase = b.flow_mol_phase
+            else:
+                flow = sum(b.flow_mol_comp[j] for j in comps)
+                flow_phase = {
+                    p: sum(b.flow_mol_phase_comp[p, j] for j in comps)
+                    for p in ("Liq", "Vap")
+                }
+            tiny_flow = 1e-14 * pyunits.mol / pyunits.s
+
+            def shift(p):
+                ratio = (
+                    0.5
+                    * (
+                        sqrt(flow_phase[p] ** 2 + (1e-9 * flow + tiny_flow) ** 2)
+                        - flow_phase[p]
+                    )
+                    / (flow + tiny_flow)
+                )
+                return (
+                    ratio
+                    * (1 * pyunits.K + 0.1 * b.temperature_bubble * ratio)
+                    / sqrt(1 + ratio**2)
+                )
+
             return b._temperature_equilibrium == 0.5 * (
                 b._t1
                 + b.temperature_dew
                 - sqrt((b._t1 - b.temperature_dew) ** 2 + b.eps_2**2)
-            )
+                + sqrt(dT**2 + b.eps_2**2)
+                - sqrt(dT**2 + tiny**2)
+            ) + shift("Vap") - shift("Liq")
 
         self._teq_constraint = Constraint(rule=rule_teq)
 
@@ -1066,6 +1220,38 @@ class ActivityCoeffStateBlockData(StateBlockData):
         self.eq_phase_equilibrium = Constraint(
             self.params.component_list, rule=rule_phase_eq
         )
+
+        # Start values at the default state, between the bubble and dew points. If both
+        # phases have the same composition and all vapor pressures equal the pressure, the
+        # equations do not determine the phase flows (see _set_phase_start_values)
+        temperatures = (
+            self.temperature_bubble,
+            self.temperature_dew,
+            self._t1,
+            self._temperature_equilibrium,
+        )
+        default = [T.value for T in temperatures]
+        try:
+            calculate_variable_from_constraint(
+                self.temperature_bubble, self.eq_temperature_bubble
+            )
+            calculate_variable_from_constraint(
+                self.temperature_dew, self.eq_temperature_dew
+            )
+            T_start = 0.5 * (self.temperature_bubble.value + self.temperature_dew.value)
+            self._t1.set_value(T_start)
+            self._temperature_equilibrium.set_value(T_start)
+            for j in self.params.component_list:
+                calculate_variable_from_constraint(
+                    self.pressure_sat_comp[j], self.eq_P_vap[j]
+                )
+            if self.params.config.state_vars != "FTPz":
+                # Stream tables of unsolved flash units show the default values for FTPz
+                self._set_phase_start_values(vap_frac=0.5)
+        except (ArithmeticError, RuntimeError, TypeError, ValueError):
+            # Not possible at the default state, e.g. for a supercritical component
+            for T, T_default in zip(temperatures, default):
+                T.set_value(T_default)
 
     def _make_NRTL_eq(self):
 

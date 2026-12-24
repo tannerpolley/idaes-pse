@@ -100,12 +100,19 @@ The flash equations consists of the following equations depending on the choice 
 
 If the state variables are total flow, mole fraction, temperature, and pressure, then the following constraints are implemented:
 
-.. math:: F^{in} = F^{liq} + F^{vap}
 .. math:: z_{i}^{in}F^{in} = x_{i}^{liq}F^{liq} + y_{i}^{vap}F^{vap}
+.. math:: \sum_i{x_{i}^{liq}} = 1
+.. math:: \sum_i{x_{i}^{liq}} = \sum_i{y_{i}^{vap}}
+
+Together, these give the total balance, :math:`F^{in} = F^{liq} + F^{vap}`.
 
 If the state variables are component flow rates, temperature, and pressure, then the following constraints are implemented:
 
 .. math:: F^{in}_{i} = F^{liq}_{i} + F^{vap}_{i}
+.. math:: x_{p, i}\sum_j{F^{p}_{j}} = F^{p}_{i}
+.. math:: \sum_i{x_{p, i}} = 1
+
+The last equation replaces the one before it for the last component in the component list, so that the mole fractions of an empty phase still sum to 1.
 
 The equilibrium condition, the fugacity of the vapor and liquid phase are defined as follows:
 
@@ -123,9 +130,23 @@ Typically, the flash calculations are computed at a given temperature, :math:`T`
 where :math:`T_{eq}` is the equilibrium temperature at which flash calculations are computed, :math:`T` is the stream temperature, :math:`T_{1}` is the intermediate temperature variable, :math:`T_{bubble}` is the bubble point temperature of mixture, and :math:`T_{dew}` is the dew point temperature of the mixture. Note that, in the above equations, approximations are used for the max and min functions as follows:
 
 .. math:: T_{1} = 0.5{[T + T_{bubble} + \sqrt{(T-T_{bubble})^2 + \epsilon_{1}^2}]}
-.. math:: T_{eq} = 0.5{[T_{1} + T_{dew} - \sqrt{(T-T_{dew})^2 + \epsilon_{2}^2}]}
+.. math:: T_{eq} = 0.5{[T_{1} + T_{dew} - \sqrt{(T_{1}-T_{dew})^2 + \epsilon_{2}^2} + \sqrt{\Delta T^2 + \epsilon_{2}^2} - \sqrt{\Delta T^2 + (10^{-5}\epsilon_{2})^2}]} + S(F^{vap}) - S(F^{liq})
 
-where :math:`\epsilon_1` and :math:`\epsilon_2` are smoothing parameters(mutable). The default values are 0.01 and 0.0005 respectively. It is recommended that :math:`\epsilon_1` > :math:`\epsilon_2`. Please refer to reference 4 for more details. Therefore, it can be seen that if the stream temperature is less than that of the bubble point temperature, the VLE calucalations will be computed at the bubble point. Similarly, if the stream temperature is greater than the dew point temperature, then the VLE calculations are computed at the dew point temperature. For all other conditions, the equilibrium calculations will be computed at the actual temperature. 
+.. math:: \Delta T = T_{1} + T_{dew} - 2T_{bubble}
+
+.. math:: S(F^{p}) = \frac{r_{p}(1 + 0.1T_{bubble}r_{p})}{\sqrt{1 + r_{p}^2}}
+
+.. math:: r_{p} = \frac{\sqrt{(F^{p})^2 + (10^{-9}F^{in} + 10^{-14})^2} - F^{p}}{2(F^{in} + 10^{-14})}
+
+where temperatures are in K and flows in mol/s, and :math:`\epsilon_1` and :math:`\epsilon_2` are smoothing parameters (mutable). The default values are 0.01 and 0.0005 respectively. It is recommended that :math:`\epsilon_1` > :math:`\epsilon_2`. Please refer to reference 4 for more details. Therefore, it can be seen that if the stream temperature is less than that of the bubble point temperature, the VLE calculations will be computed at the bubble point. Similarly, if the stream temperature is greater than the dew point temperature, then the VLE calculations are computed at the dew point temperature. For all other conditions, the equilibrium calculations will be computed at the actual temperature.
+
+The terms with :math:`\Delta T` and :math:`S` are not in reference 4. The terms with :math:`\Delta T` keep :math:`T_{eq}` from falling below the bubble point if the bubble and dew points are close together. :math:`r_{p}` approximates :math:`max(0, -F^{p})/F^{in}`, so :math:`S` is negligible unless a phase flow is negative. It excludes solutions with a negative phase flow, which otherwise exist for pure streams and near azeotropes. Mixtures with very strong negative deviations from ideality can be an exception.
+
+The following limits apply:
+
+* For an exactly pure stream, temperature and pressure do not determine the phase split at the boiling point. The calculated vapor flow is then an arbitrary value between zero and the total flow.
+* If the bubble and dew points are less than about :math:`10^{-5}` K apart, the calculated phase can be wrong.
+* A Flash unit with ``state_vars="FcTP"``, a superheated feed and zero heat duty may not converge with the default initializer. Setting the IPOPT options ``bound_push`` and ``bound_frac`` to ``1e-8`` in its ``solver_options`` resolves this.
 
 Additional constraints are included in the model to compute the thermodynamic properties such as component saturation pressure, enthalpy, specific heat capacity. Please note that, these constraints are added only if the variable is called for when building the model. This eliminates adding unnecessary constraints to compute properties that are not needed in the model. 
 

@@ -431,7 +431,8 @@ def test_ideal_prop_max_iter(model2):
 
     assert tc == TerminationCondition.optimal
     assert prog == 1
-    assert ni == 19
+    # Crossing a phase boundary in 3 iterations is only possible with small steps
+    assert ni == 70
 
     # Check for VLE results
     assert model2.fs.state_block.mole_frac_phase_comp[
